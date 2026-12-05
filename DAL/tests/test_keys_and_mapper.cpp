@@ -1207,4 +1207,63 @@ namespace
         EXPECT_EQ((*inRangeRes)[1].getFirstName(), "Grace");
     }
 
+    TEST(PhaseO7aUtcTimestampBoundsTest, FarFutureYear2500RoundTripAndNanosecondOverflowRejection)
+    {
+        // 1. Year 2500 in sys_seconds and sys_time<milliseconds> must NOT overflow through 64-bit nanoseconds
+        const auto day2500 = std::chrono::sys_days{ std::chrono::year{ 2500 } / std::chrono::June / std::chrono::day{ 15 } };
+        const auto sec2500 =
+            std::chrono::sys_seconds{ day2500 + std::chrono::hours{ 12 } + std::chrono::minutes{ 34 } + std::chrono::seconds{ 56 } };
+        const auto ms2500 = std::chrono::sys_time<std::chrono::milliseconds>{ sec2500 } + std::chrono::milliseconds{ 789 };
+
+        auto fmtSec = DAL::Schema::detail::try_format_sys_time_iso8601(sec2500);
+        ASSERT_TRUE(fmtSec.has_value()) << fmtSec.error().to_string();
+        EXPECT_EQ(*fmtSec, "2500-06-15T12:34:56Z");
+
+        auto parsedSec = DAL::Schema::detail::parse_sys_time_iso8601<std::chrono::sys_seconds>(*fmtSec);
+        ASSERT_TRUE(parsedSec.has_value()) << parsedSec.error().to_string();
+        EXPECT_EQ(*parsedSec, sec2500);
+
+        auto fmtMs = DAL::Schema::detail::try_format_sys_time_iso8601(ms2500);
+        ASSERT_TRUE(fmtMs.has_value()) << fmtMs.error().to_string();
+        EXPECT_EQ(*fmtMs, "2500-06-15T12:34:56.789Z");
+
+        auto parsedMs = DAL::Schema::detail::parse_sys_time_iso8601<std::chrono::sys_time<std::chrono::milliseconds>>(*fmtMs);
+        ASSERT_TRUE(parsedMs.has_value()) << parsedMs.error().to_string();
+        EXPECT_EQ(*parsedMs, ms2500);
+
+        // 2. Parsing year 2500 into 64-bit nanoseconds (max year 2262) MUST return typed ConstraintViolation
+        auto overflowNs = DAL::Schema::detail::parse_sys_time_iso8601<std::chrono::sys_time<std::chrono::nanoseconds>>(*fmtSec);
+        ASSERT_FALSE(overflowNs.has_value());
+        EXPECT_EQ(overflowNs.error().code, Core::DbErrorCode::ConstraintViolation);
+
+        // 3. Year outside fixed-width ISO-8601 [0000, 9999] MUST be rejected before writing
+        const auto year10000 =
+            std::chrono::sys_seconds{ std::chrono::sys_days{ std::chrono::year{ 10000 } / std::chrono::January / std::chrono::day{ 1 } } };
+        auto outOfRange = DAL::Schema::detail::try_format_sys_time_iso8601(year10000);
+        ASSERT_FALSE(outOfRange.has_value());
+        EXPECT_EQ(outOfRange.error().code, Core::DbErrorCode::ConstraintViolation);
+
+        // 4. End-to-end DB round-trip of year-2500 timestamp
+        auto connRes = DAL::SQLiteConnection::open_in_memory();
+        ASSERT_TRUE(connRes.has_value());
+        U2EventsContext db(connRes.value());
+        ASSERT_TRUE(db.ensure_created().has_value());
+
+        auto added = db.events.add_returning(
+            U2Event{
+                .id = 0,
+                .title = "FarFuture",
+                .created_at = sec2500,
+                .updated_at = ms2500,
+                .due_date = std::chrono::year{ 2500 } / std::chrono::June / std::chrono::day{ 15 },
+                .attachment_path = std::filesystem::path{ "future.bin" },
+                .uuid = {},
+                .priority = U2Priority::Medium,
+                .completed_date = std::nullopt,
+            });
+        ASSERT_TRUE(added.has_value()) << added.error().to_string();
+        EXPECT_EQ(added->created_at, sec2500);
+        EXPECT_EQ(added->updated_at, ms2500);
+    }
+
 } // namespace

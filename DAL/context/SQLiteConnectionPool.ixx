@@ -20,13 +20,31 @@ export namespace DAL
 
     class SQLiteConnectionPool;
 
+    namespace detail
+    {
+        struct PoolLeaseControlBlock
+        {
+            std::shared_ptr<SQLiteConnectionPool> pool;
+            std::shared_ptr<SQLiteConnection> conn;
+
+            PoolLeaseControlBlock(std::shared_ptr<SQLiteConnectionPool> p, std::shared_ptr<SQLiteConnection> c) noexcept
+                : pool(std::move(p))
+                , conn(std::move(c))
+            {
+            }
+
+            ~PoolLeaseControlBlock() noexcept;
+        };
+    } // namespace detail
+
     class PooledConnection
     {
     public:
         PooledConnection() = default;
-        PooledConnection(std::shared_ptr<SQLiteConnectionPool> pool, std::shared_ptr<SQLiteConnection> conn) noexcept
-            : pool_(std::move(pool))
-            , conn_(std::move(conn))
+        PooledConnection(std::shared_ptr<SQLiteConnectionPool> pool, std::shared_ptr<SQLiteConnection> conn)
+            : lease_(
+                  (pool && conn) ? std::make_shared<detail::PoolLeaseControlBlock>(std::move(pool), std::move(conn))
+                                 : std::shared_ptr<detail::PoolLeaseControlBlock>{})
         {
         }
 
@@ -34,8 +52,7 @@ export namespace DAL
         PooledConnection& operator=(const PooledConnection&) = delete;
 
         PooledConnection(PooledConnection&& other) noexcept
-            : pool_(std::move(other.pool_))
-            , conn_(std::move(other.conn_))
+            : lease_(std::move(other.lease_))
         {
         }
 
@@ -44,8 +61,7 @@ export namespace DAL
             if (this != &other)
             {
                 reset();
-                pool_ = std::move(other.pool_);
-                conn_ = std::move(other.conn_);
+                lease_ = std::move(other.lease_);
             }
             return *this;
         }
@@ -55,36 +71,44 @@ export namespace DAL
             reset();
         }
 
-        void reset() noexcept;
+        void reset() noexcept
+        {
+            lease_.reset();
+        }
 
         [[nodiscard]] explicit operator bool() const noexcept
         {
-            return conn_ != nullptr;
+            return lease_ != nullptr && lease_->conn != nullptr;
         }
 
         [[nodiscard]] SQLiteConnection* get() const noexcept
         {
-            return conn_.get();
+            return lease_ ? lease_->conn.get() : nullptr;
         }
 
         [[nodiscard]] SQLiteConnection* operator->() const noexcept
         {
-            return conn_.get();
+            return get();
         }
 
         [[nodiscard]] SQLiteConnection& operator*() const noexcept
         {
-            return *conn_;
+            return *lease_->conn;
         }
 
+        // Returns an aliasing shared_ptr that keeps the pool lease alive as long as
+        // any dependent DbContext, DbSet, DbQuery, or lazy std::generator stream holds it.
         [[nodiscard]] std::shared_ptr<SQLiteConnection> connection() const noexcept
         {
-            return conn_;
+            if (!lease_ || !lease_->conn)
+            {
+                return {};
+            }
+            return std::shared_ptr<SQLiteConnection>(lease_, lease_->conn.get());
         }
 
     private:
-        std::shared_ptr<SQLiteConnectionPool> pool_;
-        std::shared_ptr<SQLiteConnection> conn_;
+        std::shared_ptr<detail::PoolLeaseControlBlock> lease_;
     };
 
     class SQLiteConnectionPool : public std::enable_shared_from_this<SQLiteConnectionPool>
@@ -308,6 +332,7 @@ export namespace DAL
 
     private:
         friend class PooledConnection;
+        friend struct detail::PoolLeaseControlBlock;
 
         [[nodiscard]] std::expected<std::shared_ptr<SQLiteConnection>, Core::DbError> open_connection() const
         {
@@ -322,6 +347,7 @@ export namespace DAL
             }
             try
             {
+                conn->finalize_active_cursors();
                 if (conn->is_open() && conn->in_transaction())
                 {
                     (void)conn->rollback();
@@ -353,19 +379,17 @@ export namespace DAL
         bool closed_{ false };
     };
 
-    inline void PooledConnection::reset() noexcept
+    namespace detail
     {
-        if (pool_ && conn_)
+        inline PoolLeaseControlBlock::~PoolLeaseControlBlock() noexcept
         {
-            auto pool = std::move(pool_);
-            auto conn = std::move(conn_);
-            pool->release(std::move(conn));
+            if (pool && conn)
+            {
+                auto p = std::move(pool);
+                auto c = std::move(conn);
+                p->release(std::move(c));
+            }
         }
-        else
-        {
-            pool_.reset();
-            conn_.reset();
-        }
-    }
+    } // namespace detail
 
 } // namespace DAL

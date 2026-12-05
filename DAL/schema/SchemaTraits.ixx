@@ -272,12 +272,17 @@ export namespace DAL::Schema
         inline constexpr std::size_t byte_array_extent_v = byte_array_extent<std::remove_cvref_t<T>>::value;
 
         template<typename Duration>
-        [[nodiscard]] inline std::string format_sys_time_iso8601(std::chrono::sys_time<Duration> tp)
+        [[nodiscard]] inline std::expected<std::string, Core::DbError> try_format_sys_time_iso8601(std::chrono::sys_time<Duration> tp)
         {
             const auto dp = std::chrono::floor<std::chrono::days>(tp);
             const std::chrono::year_month_day ymd{ dp };
-            const std::chrono::hh_mm_ss<Duration> hms{ tp - dp };
             const int yr = static_cast<int>(ymd.year());
+            if (!ymd.ok() || yr < 0 || yr > 9999)
+            {
+                return std::unexpected<Core::DbError>{ Core::DbError::constraint_violation(
+                    "UTC timestamp year is outside fixed-width ISO-8601 range [0000, 9999]") };
+            }
+            const std::chrono::hh_mm_ss<Duration> hms{ tp - dp };
             const unsigned mo = static_cast<unsigned>(ymd.month());
             const unsigned da = static_cast<unsigned>(ymd.day());
             const auto hr = static_cast<unsigned>(hms.hours().count());
@@ -304,6 +309,17 @@ export namespace DAL::Schema
                 return std::format(
                     "{:04d}-{:02d}-{:02d}T{:02d}:{:02d}:{:02d}.{:09d}Z", yr, mo, da, hr, mi, sc, static_cast<long long>(sub));
             }
+        }
+
+        template<typename Duration>
+        [[nodiscard]] inline std::string format_sys_time_iso8601(std::chrono::sys_time<Duration> tp)
+        {
+            auto res = try_format_sys_time_iso8601(tp);
+            if (!res)
+            {
+                throw std::out_of_range(res.error().message);
+            }
+            return std::move(*res);
         }
 
         [[nodiscard]] inline std::expected<std::chrono::year_month_day, Core::DbError> parse_ymd_iso8601(std::string_view sv)
@@ -417,9 +433,27 @@ export namespace DAL::Schema
             }
 
             const std::chrono::sys_days days_tp{ *ymd_res };
-            const auto secs_tp = days_tp + std::chrono::hours{ *hr } + std::chrono::minutes{ *mi } + std::chrono::seconds{ *sc };
-            const auto total_ns = std::chrono::time_point_cast<std::chrono::nanoseconds>(secs_tp) + std::chrono::nanoseconds{ frac_ns };
-            return std::chrono::time_point_cast<Duration>(total_ns);
+            const std::chrono::sys_seconds secs_tp =
+                days_tp + std::chrono::hours{ *hr } + std::chrono::minutes{ *mi } + std::chrono::seconds{ *sc };
+
+            using Rep = typename Duration::rep;
+            using Period = typename Duration::period;
+            __extension__ using i128 = __int128;
+            const i128 secs_val = static_cast<i128>(secs_tp.time_since_epoch().count());
+            const i128 num = static_cast<i128>(Period::num);
+            const i128 den = static_cast<i128>(Period::den);
+            const i128 whole_ticks = (secs_val * den) / num;
+            const i128 frac_ticks = (static_cast<i128>(frac_ns) * den) / (static_cast<i128>(1'000'000'000LL) * num);
+            const i128 total_ticks = whole_ticks + frac_ticks;
+
+            const i128 rep_min = static_cast<i128>(std::numeric_limits<Rep>::min());
+            const i128 rep_max = static_cast<i128>(std::numeric_limits<Rep>::max());
+            if (total_ticks < rep_min || total_ticks > rep_max)
+            {
+                return std::unexpected<Core::DbError>{ Core::DbError::constraint_violation(
+                    "ISO-8601 timestamp overflows target std::chrono::sys_time precision") };
+            }
+            return SysTimeT{ Duration{ static_cast<Rep>(total_ticks) } };
         }
 
         template<typename T>

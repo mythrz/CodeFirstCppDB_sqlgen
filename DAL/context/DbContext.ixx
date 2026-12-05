@@ -221,6 +221,7 @@ export namespace DAL
         }
 
         // Lazy C++26 std::generator streaming over arbitrary typed SQL queries.
+        // Synchronously captures owning connection handle by value before coroutine initial suspension.
         template<typename RowT>
         [[nodiscard]] std::generator<std::expected<RowT, Core::DbError>> stream_as(
             std::string sql, std::vector<DynamicCell> params = {}) const
@@ -228,18 +229,96 @@ export namespace DAL
                 c.template stream_as<RowT>(std::move(s), std::move(p));
             }
         {
-            if (!is_connected())
+            return stream_as_impl<RowT>(conn_, std::move(sql), std::move(params));
+        }
+
+    private:
+        template<typename RowT>
+        [[nodiscard]] static std::generator<std::expected<RowT, Core::DbError>> stream_as_impl(
+            std::shared_ptr<ConnectionHandle> owned_conn, std::string sql, std::vector<DynamicCell> params)
+        {
+            if (!owned_conn || !owned_conn->is_open())
             {
                 co_yield std::unexpected<Core::DbError>{ Core::DbError::connection_error(
                     "Cannot stream query: database connection is closed or null") };
                 co_return;
             }
-            for (auto&& row : conn_->template stream_as<RowT>(std::move(sql), std::move(params)))
+            for (auto&& row : owned_conn->template stream_as<RowT>(std::move(sql), std::move(params)))
             {
                 co_yield std::move(row);
             }
         }
 
+        [[nodiscard]] std::size_t in_clause_chunk_size() const noexcept
+        {
+            if constexpr (requires(const ConnectionHandle& c) { c.variable_limit(); })
+            {
+                if (conn_)
+                {
+                    const int lim = conn_->variable_limit();
+                    if (lim > 0)
+                    {
+                        return static_cast<std::size_t>(lim);
+                    }
+                }
+            }
+            return 999u;
+        }
+
+        [[nodiscard]] static Core::DbError attach_rollback_error(Core::DbError primary, const std::expected<void, Core::DbError>& rb_res)
+        {
+            if (!rb_res)
+            {
+                primary.message += std::format(" (rollback also failed: {})", rb_res.error().message);
+            }
+            return primary;
+        }
+
+        template<std::meta::info ColM, typename SetT, typename ValT>
+        [[nodiscard]] std::expected<std::vector<typename std::remove_cvref_t<SetT>::DomainType>, Core::DbError> query_in_chunks(
+            SetT& target_set, const std::vector<ValT>& vals) const
+        {
+            using DomainT = typename std::remove_cvref_t<SetT>::DomainType;
+            std::vector<DomainT> out;
+            if (vals.empty())
+            {
+                return out;
+            }
+            std::set<ValT> seen;
+            std::vector<ValT> unique_vals;
+            unique_vals.reserve(vals.size());
+            for (const auto& v : vals)
+            {
+                if (seen.insert(v).second)
+                {
+                    unique_vals.push_back(v);
+                }
+            }
+            const std::size_t chunk_sz = std::max<std::size_t>(1u, in_clause_chunk_size());
+            if (unique_vals.size() <= chunk_sz)
+            {
+                return target_set.where_sql(Schema::col_of<ColM>.in(unique_vals)).try_to_vector();
+            }
+            for (std::size_t offset = 0; offset < unique_vals.size(); offset += chunk_sz)
+            {
+                const std::size_t count = std::min(chunk_sz, unique_vals.size() - offset);
+                std::vector<ValT> slice(
+                    unique_vals.begin() + static_cast<std::ptrdiff_t>(offset),
+                    unique_vals.begin() + static_cast<std::ptrdiff_t>(offset + count));
+                auto part = target_set.where_sql(Schema::col_of<ColM>.in(slice)).try_to_vector();
+                if (!part)
+                {
+                    return std::unexpected<Core::DbError>{ part.error() };
+                }
+                for (auto& item : *part)
+                {
+                    out.push_back(std::move(item));
+                }
+            }
+            return out;
+        }
+
+    public:
         // Type alias for zero-boilerplate DbSet declarations inside derived DbContext classes
         template<typename Domain, typename DTO = Schema::SchemaOf_t<Domain>, typename KeyType = Schema::EntityKey_t<Domain, DTO>>
         using Set = DbSet<Domain, DTO, ConnectionHandle, KeyType>;
@@ -1125,7 +1204,7 @@ export namespace DAL
                 const JunctionDTO j_dto = DAL::Mappers::MapperTraits<JunctionDomain, JunctionDTO>::to_dto(junction);
                 target_fks.push_back(Schema::extract_fk_value<JunctionDTO, TargetDTO>(j_dto));
             }
-            return target_set.where_sql(Schema::col_of<target_m>.in(target_fks)).try_to_vector();
+            return self.template query_in_chunks<target_m>(target_set, target_fks);
         }
 
         template<typename ChildDomain, typename ParentDomain, typename Self>
@@ -1152,7 +1231,7 @@ export namespace DAL
                 const ParentDTO p_dto = DAL::Mappers::MapperTraits<ParentDomain, ParentDTO>::to_dto(parent);
                 ref_vals.push_back(static_cast<FkValueType>(Schema::extract_referenced_parent_value<ChildDTO, ParentDTO>(p_dto)));
             }
-            return child_set.where_sql(Schema::col_of<fk_m>.in(ref_vals)).try_to_vector();
+            return self.template query_in_chunks<fk_m>(child_set, ref_vals);
         }
 
         template<typename ChildDomain, std::ranges::input_range R, typename Self>
@@ -1196,7 +1275,7 @@ export namespace DAL
                 const ChildDTO c_dto = DAL::Mappers::MapperTraits<ChildDomain, ChildDTO>::to_dto(child);
                 fk_vals.push_back(Schema::extract_fk_value<ChildDTO, ParentDTO>(c_dto));
             }
-            return parent_set.where_sql(Schema::col_of<target_m>.in(fk_vals)).try_to_vector();
+            return self.template query_in_chunks<target_m>(parent_set, fk_vals);
         }
 
         template<typename ParentDomain, std::ranges::input_range R, typename Self>
@@ -1318,7 +1397,7 @@ export namespace DAL
                 const JunctionDTO j_dto = DAL::Mappers::MapperTraits<JunctionDomain, JunctionDTO>::to_dto(junction);
                 target_fks.push_back(Schema::extract_fk_value<JunctionDTO, TargetDTO>(j_dto));
             }
-            return target_set.where_sql(Schema::col_of<target_m>.in(target_fks)).try_to_vector();
+            return self.template query_in_chunks<target_m>(target_set, target_fks);
         }
 
         template<typename TargetDomain, typename JunctionDomain, std::ranges::input_range R, typename Self>
@@ -1384,7 +1463,7 @@ export namespace DAL
                         target_fks.push_back(tfk);
                     }
                 }
-                auto targets_res = target_set.where_sql(Schema::col_of<target_m>.in(target_fks)).try_to_vector();
+                auto targets_res = self.template query_in_chunks<target_m>(target_set, target_fks);
                 if (!targets_res)
                 {
                     return std::unexpected<Core::DbError>{ targets_res.error() };
@@ -1634,21 +1713,21 @@ export namespace DAL
             {
                 if (auto op_res = run_all_ops(); !op_res)
                 {
-                    (void)rollback_to_savepoint(sp_name);
+                    auto rb_res = rollback_to_savepoint(sp_name);
                     release_savepoint_depth();
                     state_->restore_baselines(save_cp);
                     truncate_pending_changes(base_idx);
-                    return op_res;
+                    return std::unexpected<Core::DbError>{ attach_rollback_error(op_res.error(), rb_res) };
                 }
 
                 truncate_pending_changes(base_idx);
                 auto rel_res = release_savepoint(sp_name);
                 if (!rel_res)
                 {
-                    (void)rollback_to_savepoint(sp_name);
+                    auto rb_res = rollback_to_savepoint(sp_name);
                     release_savepoint_depth();
                     state_->restore_baselines(save_cp);
-                    return rel_res;
+                    return std::unexpected<Core::DbError>{ attach_rollback_error(rel_res.error(), rb_res) };
                 }
                 release_savepoint_depth();
                 return {};

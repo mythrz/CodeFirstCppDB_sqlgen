@@ -30,7 +30,8 @@ export namespace DAL
             }
             else if constexpr (Schema::detail::is_sys_time_v<T>)
             {
-                return Schema::detail::format_sys_time_iso8601(val);
+                auto fmt_res = Schema::detail::try_format_sys_time_iso8601(val);
+                return fmt_res ? std::move(*fmt_res) : std::string{};
             }
             else if constexpr (Schema::detail::is_ymd_v<T>)
             {
@@ -71,6 +72,15 @@ export namespace DAL
                 if (val.has_value())
                 {
                     return validate_query_val(*val);
+                }
+                return std::nullopt;
+            }
+            else if constexpr (Schema::detail::is_sys_time_v<T>)
+            {
+                auto fmt_res = Schema::detail::try_format_sys_time_iso8601(val);
+                if (!fmt_res)
+                {
+                    return fmt_res.error();
                 }
                 return std::nullopt;
             }
@@ -1787,24 +1797,31 @@ export namespace DAL
         }
 
         // Lazy C++26 std::generator row-by-row streaming (O(1) memory footprint).
+        // Captures full query state and owning connection handle by value before initial suspension.
         [[nodiscard]] std::generator<std::expected<Domain, Core::DbError>> stream() const
         {
-            if (!conn_)
+            return stream_impl(*this);
+        }
+
+    private:
+        [[nodiscard]] static std::generator<std::expected<Domain, Core::DbError>> stream_impl(DbQuery owned)
+        {
+            if (!owned.conn_)
             {
                 co_yield std::unexpected<Core::DbError>{ Core::DbError::connection_error("Database connection is null") };
                 co_return;
             }
-            if (!conn_->is_open())
+            if (!owned.conn_->is_open())
             {
                 co_yield std::unexpected<Core::DbError>{ Core::DbError::connection_error("Database connection is closed") };
                 co_return;
             }
-            if (validation_error_)
+            if (owned.validation_error_)
             {
-                co_yield std::unexpected<Core::DbError>{ *validation_error_ };
+                co_yield std::unexpected<Core::DbError>{ *owned.validation_error_ };
                 co_return;
             }
-            if (limit_.has_value() && *limit_ == 0)
+            if (owned.limit_.has_value() && *owned.limit_ == 0)
             {
                 co_yield std::unexpected<Core::DbError>{ Core::DbError::constraint_violation("Query limit must be greater than 0") };
                 co_return;
@@ -1812,7 +1829,7 @@ export namespace DAL
 
             if constexpr (requires(const ConnectionHandle& c) { c.template stream_typed_read<DTO>(sqlgen::read<std::vector<DTO>>); })
             {
-                for (auto&& dto_res : stream_query(*conn_))
+                for (auto&& dto_res : owned.stream_query(*owned.conn_))
                 {
                     if (!dto_res)
                     {
@@ -1820,16 +1837,16 @@ export namespace DAL
                         co_return;
                     }
                     Domain entity = DAL::Mappers::MapperTraits<Domain, DTO>::to_domain(*dto_res);
-                    if (track_fn_)
+                    if (owned.track_fn_ && (!owned.is_context_alive_fn_ || owned.is_context_alive_fn_()))
                     {
-                        track_fn_(entity);
+                        owned.track_fn_(entity);
                     }
                     co_yield std::move(entity);
                 }
             }
             else
             {
-                auto vec = try_to_vector();
+                auto vec = owned.try_to_vector();
                 if (!vec)
                 {
                     co_yield std::unexpected<Core::DbError>{ vec.error() };
@@ -1842,6 +1859,7 @@ export namespace DAL
             }
         }
 
+    public:
         [[nodiscard]] std::expected<std::size_t, Core::DbError> try_count() const
         {
             if (!conn_)
@@ -2582,6 +2600,26 @@ export namespace DAL
             {
                 return std::unexpected<Core::DbError>{ Core::DbError::constraint_violation(
                     "Bulk update_where does not support limit or offset pagination") };
+            }
+            if constexpr (Schema::has_auto_incr_primary_key<DTO>())
+            {
+                constexpr auto pk_m = Schema::primary_key_member<DTO>();
+                constexpr bool updates_auto_pk = ((DAL::Mappers::resolve_dto_member<Domain, DTO, ColLiterals>() == pk_m) || ...);
+                if constexpr (updates_auto_pk)
+                {
+                    return std::unexpected<Core::DbError>{ Core::DbError::constraint_violation(
+                        "Cannot overwrite an ORM-managed AUTOINCREMENT primary key column via bulk update_where") };
+                }
+            }
+            if constexpr (Schema::has_version_column<DTO>())
+            {
+                constexpr auto ver_m = Schema::version_member<DTO>();
+                constexpr bool updates_version = ((DAL::Mappers::resolve_dto_member<Domain, DTO, ColLiterals>() == ver_m) || ...);
+                if constexpr (updates_version)
+                {
+                    return std::unexpected<Core::DbError>{ Core::DbError::constraint_violation(
+                        "Cannot overwrite an ORM-managed [[=DAL::Schema::version]] column via bulk update_where") };
+                }
             }
             auto make_set_expr = []<rfl::internal::StringLiteral ColLit, typename ValT>(const ValT& v)
             {

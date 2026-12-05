@@ -1420,4 +1420,47 @@ namespace
         EXPECT_EQ((*rangeChildren)[0].code, "ORD-1");
     }
 
+    TEST(PhaseO8aChunkedRelationReadsTest, GroupedAndBatchedReadsChunkAcrossLoweredVariableLimit)
+    {
+        auto connRes = DAL::SQLiteConnection::open_in_memory();
+        ASSERT_TRUE(connRes.has_value());
+        auto conn = *connRes;
+        U3ShopContext db(conn);
+        ASSERT_TRUE(db.ensure_created().has_value());
+
+        std::vector<U3Customer> customers;
+        for (int i = 1; i <= 5; ++i)
+        {
+            auto c = db.customers.add_returning(U3Customer{ 0, std::format("Cust{}", i) });
+            ASSERT_TRUE(c.has_value());
+            customers.push_back(*c);
+        }
+        // Seed orders for customers 1, 2, 4, 5 (leave customer 3 with 0 orders to verify empty-group slot preservation)
+        ASSERT_TRUE(db.orders.add(U3Order{ 0, "O1a", customers[0].id }).has_value());
+        ASSERT_TRUE(db.orders.add(U3Order{ 0, "O1b", customers[0].id }).has_value());
+        ASSERT_TRUE(db.orders.add(U3Order{ 0, "O2a", customers[1].id }).has_value());
+        ASSERT_TRUE(db.orders.add(U3Order{ 0, "O4a", customers[3].id }).has_value());
+        ASSERT_TRUE(db.orders.add(U3Order{ 0, "O5a", customers[4].id }).has_value());
+
+        // Lower SQLITE_LIMIT_VARIABLE_NUMBER to 2 so 5-key IN (...) MUST chunk into 3 batches (2 + 2 + 1)
+        const int prevLim = sqlite3_limit(conn->native_handle(), SQLITE_LIMIT_VARIABLE_NUMBER, 2);
+        ASSERT_GT(prevLim, 2);
+
+        auto grouped = db.query_children_grouped<U3Order>(customers);
+        ASSERT_TRUE(grouped.has_value()) << grouped.error().to_string();
+        ASSERT_EQ(grouped->size(), 5u);
+        EXPECT_EQ((*grouped)[0].first.name, "Cust1");
+        EXPECT_EQ((*grouped)[0].second.size(), 2u);
+        EXPECT_EQ((*grouped)[1].first.name, "Cust2");
+        EXPECT_EQ((*grouped)[1].second.size(), 1u);
+        EXPECT_EQ((*grouped)[2].first.name, "Cust3");
+        EXPECT_TRUE((*grouped)[2].second.empty());
+        EXPECT_EQ((*grouped)[3].first.name, "Cust4");
+        EXPECT_EQ((*grouped)[3].second.size(), 1u);
+        EXPECT_EQ((*grouped)[4].first.name, "Cust5");
+        EXPECT_EQ((*grouped)[4].second.size(), 1u);
+
+        sqlite3_limit(conn->native_handle(), SQLITE_LIMIT_VARIABLE_NUMBER, prevLim);
+    }
+
 } // namespace

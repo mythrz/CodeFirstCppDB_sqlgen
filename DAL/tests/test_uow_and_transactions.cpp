@@ -2595,4 +2595,151 @@ namespace
         EXPECT_FALSE(pool->acquire().has_value());
     }
 
+    // =========================================================================
+    // Phase O2 / O5 / O6: Native Error Codes, Version Overflow, Pool Lease & Streams
+    // =========================================================================
+
+    struct[[= DAL::Schema::table("O2Parents")]] O2Parent
+    {
+        [[= DAL::Schema::primary_key{ true }]] std::int32_t id = 0;
+        std::string name;
+    };
+
+    struct[[= DAL::Schema::table("O2Children")]] O2Child
+    {
+        [[= DAL::Schema::primary_key{ true }]] std::int32_t id = 0;
+        [[= DAL::Schema::references<O2Parent>("id")]] std::int32_t parent_id = 0;
+        std::string label;
+        [[= DAL::Schema::version{}]] std::int64_t row_version = 1;
+    };
+
+    struct O2Context : DAL::DbContextBase<DAL::SQLiteConnection>
+    {
+        Set<O2Parent> parents{ this };
+        Set<O2Child> children{ this };
+
+        explicit O2Context(std::shared_ptr<DAL::SQLiteConnection> c)
+            : DAL::DbContextBase<DAL::SQLiteConnection>(std::move(c))
+        {
+        }
+    };
+
+    TEST(PhaseO2O5O6HardeningTest, NativeErrorCodeCaptureVersionExhaustedAndBulkOverwriteGuard)
+    {
+        auto connRes = DAL::SQLiteConnection::open_in_memory();
+        ASSERT_TRUE(connRes.has_value());
+        O2Context db(connRes.value());
+        ASSERT_TRUE(db.ensure_created().has_value());
+
+        // 1. Native extended error code captured on FK violation (SQLITE_CONSTRAINT_FOREIGNKEY == 787)
+        auto fkFail = db.children.add(O2Child{ .id = 0, .parent_id = 9999, .label = "orphan", .row_version = 1 });
+        ASSERT_FALSE(fkFail.has_value());
+        EXPECT_EQ(fkFail.error().code, Core::DbErrorCode::ConstraintViolation);
+        EXPECT_EQ(fkFail.error().native_code, 787);
+
+        auto parent = db.parents.add_returning(O2Parent{ .id = 0, .name = "P1" });
+        ASSERT_TRUE(parent.has_value());
+        auto child = db.children.add_returning(
+            O2Child{ .id = 0, .parent_id = parent->id, .label = "ok", .row_version = std::numeric_limits<std::int64_t>::max() });
+        ASSERT_TRUE(child.has_value());
+
+        // 2. Bulk update_where rejects overwriting AUTOINCREMENT PK or [[=version]] columns
+        auto badPkUpd = db.children.where_equal<"id">(child->id).update_where<"id">(99);
+        ASSERT_FALSE(badPkUpd.has_value());
+        EXPECT_EQ(badPkUpd.error().code, Core::DbErrorCode::ConstraintViolation);
+
+        auto badVerUpd = db.children.where_equal<"id">(child->id).update_where<"row_version">(1);
+        ASSERT_FALSE(badVerUpd.has_value());
+        EXPECT_EQ(badVerUpd.error().code, Core::DbErrorCode::ConstraintViolation);
+
+        // 3. Updating entity at max version counter returns VersionExhausted instead of overflowing
+        child->label = "overflow";
+        auto verExhausted = db.children.update(*child);
+        ASSERT_FALSE(verExhausted.has_value());
+        EXPECT_EQ(verExhausted.error().code, Core::DbErrorCode::VersionExhausted);
+    }
+
+    TEST(PhaseO2O5O6HardeningTest, PoolLeaseRetentionDeferredStreamAndRollbackCursorFinalization)
+    {
+        const auto tmpPath = std::filesystem::temp_directory_path() /
+            ("codefirst_o5o6_stream_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".db");
+        struct TempCleanup
+        {
+            std::filesystem::path p;
+            ~TempCleanup() noexcept
+            {
+                std::error_code ec;
+                std::filesystem::remove(p, ec);
+                std::filesystem::remove(p.string() + "-wal", ec);
+                std::filesystem::remove(p.string() + "-shm", ec);
+            }
+        } cleanup{ tmpPath };
+
+        DAL::SQLitePoolOptions opts{};
+        opts.min_size = 1;
+        opts.max_size = 1;
+        auto poolRes = DAL::SQLiteConnectionPool::create(tmpPath, opts);
+        ASSERT_TRUE(poolRes.has_value()) << poolRes.error().to_string();
+        auto pool = *poolRes;
+
+        ASSERT_TRUE(pool->with_context<U4NotesContext>(
+                            [](U4NotesContext& ctx) -> std::expected<void, Core::DbError>
+                            {
+                                if (auto r = ctx.ensure_created(); !r)
+                                {
+                                    return r;
+                                }
+                                return ctx.notes.add_range(
+                                    std::array<U4Note, 3>{
+                                        U4Note{ 0, "n1" },
+                                        U4Note{ 0, "n2" },
+                                        U4Note{ 0, "n3" },
+                                    });
+                            })
+                        .has_value());
+
+        // 1. Saved generator from temporary DbQuery + destroyed PooledConnection & DbContext retains lease until exhausted
+        {
+            std::generator<std::expected<U4Note, Core::DbError>> savedStream = [&]()
+            {
+                auto leaseRes = pool->acquire();
+                U4NotesContext localCtx(leaseRes->connection());
+                return localCtx.notes.where_not_equal<"text">("missing").order_by<"id">().stream();
+            }();
+            // PooledConnection and localCtx are destroyed, yet lease MUST remain checked out while savedStream is alive!
+            EXPECT_EQ(pool->available(), 0u);
+
+            std::vector<std::string> texts;
+            for (auto&& row : savedStream)
+            {
+                ASSERT_TRUE(row.has_value()) << row.error().to_string();
+                texts.push_back(row->text);
+            }
+            EXPECT_EQ(texts, (std::vector<std::string>{ "n1", "n2", "n3" }));
+        }
+        // Once savedStream is destroyed, lease returns cleanly to pool
+        EXPECT_EQ(pool->available(), 1u);
+
+        // 2. Rollback finalizes active cursor statements cleanly
+        {
+            auto leaseRes = pool->acquire();
+            ASSERT_TRUE(leaseRes.has_value());
+            U4NotesContext ctx(leaseRes->connection());
+            ASSERT_TRUE(ctx.begin_transaction().has_value());
+            auto gen = ctx.notes.order_by<"id">().stream();
+            auto it = gen.begin();
+            ASSERT_NE(it, gen.end());
+            ASSERT_TRUE((*it).has_value());
+            EXPECT_EQ((*it)->text, "n1");
+
+            ASSERT_TRUE(ctx.rollback().has_value());
+            ++it;
+            if (it != gen.end())
+            {
+                EXPECT_FALSE((*it).has_value());
+            }
+        }
+        EXPECT_EQ(pool->available(), 1u);
+    }
+
 } // namespace

@@ -73,7 +73,7 @@ export namespace DAL
 
     // SQLiteConnection owns a native sqlite3* handle directly via RAII and satisfies
     // the DAL::Repositories::DatabaseConnection / TransactionalConnection / SavepointConnection concepts.
-    class SQLiteConnection
+    class SQLiteConnection : public std::enable_shared_from_this<SQLiteConnection>
     {
     public:
         explicit SQLiteConnection(sqlite3* db) noexcept
@@ -92,12 +92,44 @@ export namespace DAL
             close();
         }
 
+        void finalize_active_cursors() const noexcept
+        {
+            for (auto* stmt : active_cursors_)
+            {
+                if (stmt != nullptr)
+                {
+                    stmt->finalize();
+                }
+            }
+            active_cursors_.clear();
+        }
+
+        [[nodiscard]] int variable_limit() const noexcept
+        {
+            if (!is_open() || db_ == nullptr)
+            {
+                return 999;
+            }
+            const int lim = sqlite3_limit(db_, SQLITE_LIMIT_VARIABLE_NUMBER, -1);
+            return lim > 0 ? lim : 999;
+        }
+
+        [[nodiscard]] int native_txn_state() const noexcept
+        {
+            if (!is_open() || db_ == nullptr)
+            {
+                return 0;
+            }
+            return sqlite3_txn_state(db_, "main");
+        }
+
         void close() noexcept
         {
             if (!is_open_ && db_ == nullptr)
             {
                 return;
             }
+            finalize_active_cursors();
             if (db_ != nullptr)
             {
                 if (sqlite3_get_autocommit(db_) == 0)
@@ -460,6 +492,7 @@ export namespace DAL
             {
                 return std::unexpected<Core::DbError>{ Core::DbError::connection_error("No active transaction to rollback") };
             }
+            finalize_active_cursors();
             return exec_cstr("ROLLBACK;");
         }
 
@@ -843,6 +876,15 @@ export namespace DAL
                 if constexpr (DAL::Schema::has_version_column<DTO>())
                 {
                     constexpr auto vm = DAL::Schema::version_member<DTO>();
+                    using VerT = std::remove_cvref_t<decltype(item.[:vm:])>;
+                    if constexpr (std::is_integral_v<VerT>)
+                    {
+                        if (item.[:vm:] == std::numeric_limits<VerT>::max())
+                        {
+                            return std::unexpected<Core::DbError>{ Core::DbError::version_exhausted(
+                                "Optimistic concurrency version counter has reached its maximum representable value") };
+                        }
+                    }
                     where_clause += std::format(" AND \"{}\" = ?", std::meta::identifier_of(vm));
                 }
                 const std::string sql =
@@ -1512,6 +1554,7 @@ export namespace DAL
             {
                 return std::unexpected<Core::DbError>{ Core::DbError::constraint_violation("Invalid savepoint identifier") };
             }
+            finalize_active_cursors();
             return exec_cstr(std::format("ROLLBACK TO SAVEPOINT \"{}\"; RELEASE SAVEPOINT \"{}\";", name, name));
         }
 
@@ -1925,102 +1968,19 @@ export namespace DAL
         }
 
         // Lazy C++26 std::generator streaming over arbitrary typed SQL queries (O(1) memory).
+        // Synchronously retains owning shared_ptr (when managed) before coroutine initial suspension.
         template<typename RowT>
         [[nodiscard]] std::generator<std::expected<RowT, Core::DbError>> stream_as(
             std::string sql, std::vector<DynamicCell> params = {}) const
         {
-            if (!is_open())
-            {
-                co_yield std::unexpected<Core::DbError>{ Core::DbError::connection_error("Database connection is closed") };
-                co_return;
-            }
-            if (auto lim = detail::check_variable_limit(db_, params.size()); !lim)
-            {
-                co_yield std::unexpected<Core::DbError>{ lim.error() };
-                co_return;
-            }
-            QueryTraceGuard trace_guard(*this, sql);
-            auto stmt_res = detail::SQLiteStatement::prepare_single(db_, sql);
-            if (!stmt_res)
-            {
-                co_yield std::unexpected<Core::DbError>{ stmt_res.error() };
-                co_return;
-            }
-            auto& stmt = *stmt_res;
-            if (auto bind_res = detail::bind_dynamic_params(db_, stmt.raw(), std::span<const DynamicCell>{ params }); !bind_res)
-            {
-                co_yield std::unexpected<Core::DbError>{ bind_res.error() };
-                co_return;
-            }
-            while (true)
-            {
-                const int step_rc = stmt.step();
-                if (step_rc == SQLITE_DONE)
-                {
-                    co_return;
-                }
-                if (step_rc != SQLITE_ROW)
-                {
-                    co_yield std::unexpected<Core::DbError>{ map_sqlite_error(sqlite3_errmsg(db_)) };
-                    co_return;
-                }
-                auto row_res = detail::decode_row_by_name<RowT>(db_, stmt.raw());
-                if (!row_res)
-                {
-                    co_yield std::unexpected<Core::DbError>{ row_res.error() };
-                    co_return;
-                }
-                co_yield std::move(*row_res);
-            }
+            return stream_as_impl<RowT>(weak_from_this().lock(), this, std::move(sql), std::move(params));
         }
 
         template<typename RowT>
         [[nodiscard]] std::generator<std::expected<RowT, Core::DbError>> stream_typed_sql_bound(
             std::string sql, std::vector<DynamicCell> params) const
         {
-            if (!is_open())
-            {
-                co_yield std::unexpected<Core::DbError>{ Core::DbError::connection_error("Database connection is closed") };
-                co_return;
-            }
-            if (auto lim = detail::check_variable_limit(db_, params.size()); !lim)
-            {
-                co_yield std::unexpected<Core::DbError>{ lim.error() };
-                co_return;
-            }
-            QueryTraceGuard trace_guard(*this, sql);
-            auto stmt_res = detail::SQLiteStatement::prepare_single(db_, sql);
-            if (!stmt_res)
-            {
-                co_yield std::unexpected<Core::DbError>{ stmt_res.error() };
-                co_return;
-            }
-            auto& stmt = *stmt_res;
-            if (auto bind_res = detail::bind_dynamic_params(db_, stmt.raw(), std::span<const DynamicCell>{ params }); !bind_res)
-            {
-                co_yield std::unexpected<Core::DbError>{ bind_res.error() };
-                co_return;
-            }
-            while (true)
-            {
-                const int step_rc = stmt.step();
-                if (step_rc == SQLITE_DONE)
-                {
-                    co_return;
-                }
-                if (step_rc != SQLITE_ROW)
-                {
-                    co_yield std::unexpected<Core::DbError>{ map_sqlite_error(sqlite3_errmsg(db_)) };
-                    co_return;
-                }
-                auto row_res = detail::decode_row<RowT>(db_, stmt.raw());
-                if (!row_res)
-                {
-                    co_yield std::unexpected<Core::DbError>{ row_res.error() };
-                    co_return;
-                }
-                co_yield std::move(*row_res);
-            }
+            return stream_typed_sql_bound_impl<RowT>(weak_from_this().lock(), this, std::move(sql), std::move(params));
         }
 
         template<typename OutRowT, typename Query>
@@ -3055,6 +3015,150 @@ export namespace DAL
             std::chrono::steady_clock::time_point start_{};
         };
 
+        class CursorRegGuard
+        {
+        public:
+            CursorRegGuard(const SQLiteConnection& conn, detail::SQLiteStatement* stmt)
+                : conn_(conn)
+                , stmt_(stmt)
+            {
+                conn_.active_cursors_.push_back(stmt_);
+            }
+
+            ~CursorRegGuard() noexcept
+            {
+                auto& v = conn_.active_cursors_;
+                std::erase(v, stmt_);
+            }
+
+            CursorRegGuard(const CursorRegGuard&) = delete;
+            CursorRegGuard& operator=(const CursorRegGuard&) = delete;
+
+        private:
+            const SQLiteConnection& conn_;
+            detail::SQLiteStatement* stmt_;
+        };
+
+        template<typename RowT>
+        static std::generator<std::expected<RowT, Core::DbError>> stream_as_impl(
+            std::shared_ptr<const SQLiteConnection> owner,
+            const SQLiteConnection* raw_self,
+            std::string sql,
+            std::vector<DynamicCell> params)
+        {
+            const SQLiteConnection* self = owner ? owner.get() : raw_self;
+            if (self == nullptr || !self->is_open())
+            {
+                co_yield std::unexpected<Core::DbError>{ Core::DbError::connection_error("Database connection is closed") };
+                co_return;
+            }
+            if (auto lim = detail::check_variable_limit(self->db_, params.size()); !lim)
+            {
+                co_yield std::unexpected<Core::DbError>{ lim.error() };
+                co_return;
+            }
+            QueryTraceGuard trace_guard(*self, sql);
+            auto stmt_res = detail::SQLiteStatement::prepare_single(self->db_, sql);
+            if (!stmt_res)
+            {
+                co_yield std::unexpected<Core::DbError>{ stmt_res.error() };
+                co_return;
+            }
+            auto& stmt = *stmt_res;
+            CursorRegGuard cursor_guard(*self, &stmt);
+            if (auto bind_res = detail::bind_dynamic_params(self->db_, stmt.raw(), std::span<const DynamicCell>{ params }); !bind_res)
+            {
+                co_yield std::unexpected<Core::DbError>{ bind_res.error() };
+                co_return;
+            }
+            while (true)
+            {
+                if (stmt.raw() == nullptr)
+                {
+                    co_yield std::unexpected<Core::DbError>{ Core::DbError::connection_error(
+                        "Stream cursor finalized by transaction rollback or connection close") };
+                    co_return;
+                }
+                const int step_rc = stmt.step();
+                if (step_rc == SQLITE_DONE)
+                {
+                    co_return;
+                }
+                if (step_rc != SQLITE_ROW)
+                {
+                    co_yield std::unexpected<Core::DbError>{ detail::map_sqlite_db_error(self->db_) };
+                    co_return;
+                }
+                auto row_res = detail::decode_row_by_name<RowT>(self->db_, stmt.raw());
+                if (!row_res)
+                {
+                    co_yield std::unexpected<Core::DbError>{ row_res.error() };
+                    co_return;
+                }
+                co_yield std::move(*row_res);
+            }
+        }
+
+        template<typename RowT>
+        static std::generator<std::expected<RowT, Core::DbError>> stream_typed_sql_bound_impl(
+            std::shared_ptr<const SQLiteConnection> owner,
+            const SQLiteConnection* raw_self,
+            std::string sql,
+            std::vector<DynamicCell> params)
+        {
+            const SQLiteConnection* self = owner ? owner.get() : raw_self;
+            if (self == nullptr || !self->is_open())
+            {
+                co_yield std::unexpected<Core::DbError>{ Core::DbError::connection_error("Database connection is closed") };
+                co_return;
+            }
+            if (auto lim = detail::check_variable_limit(self->db_, params.size()); !lim)
+            {
+                co_yield std::unexpected<Core::DbError>{ lim.error() };
+                co_return;
+            }
+            QueryTraceGuard trace_guard(*self, sql);
+            auto stmt_res = detail::SQLiteStatement::prepare_single(self->db_, sql);
+            if (!stmt_res)
+            {
+                co_yield std::unexpected<Core::DbError>{ stmt_res.error() };
+                co_return;
+            }
+            auto& stmt = *stmt_res;
+            CursorRegGuard cursor_guard(*self, &stmt);
+            if (auto bind_res = detail::bind_dynamic_params(self->db_, stmt.raw(), std::span<const DynamicCell>{ params }); !bind_res)
+            {
+                co_yield std::unexpected<Core::DbError>{ bind_res.error() };
+                co_return;
+            }
+            while (true)
+            {
+                if (stmt.raw() == nullptr)
+                {
+                    co_yield std::unexpected<Core::DbError>{ Core::DbError::connection_error(
+                        "Stream cursor finalized by transaction rollback or connection close") };
+                    co_return;
+                }
+                const int step_rc = stmt.step();
+                if (step_rc == SQLITE_DONE)
+                {
+                    co_return;
+                }
+                if (step_rc != SQLITE_ROW)
+                {
+                    co_yield std::unexpected<Core::DbError>{ detail::map_sqlite_db_error(self->db_) };
+                    co_return;
+                }
+                auto row_res = detail::decode_row<RowT>(self->db_, stmt.raw());
+                if (!row_res)
+                {
+                    co_yield std::unexpected<Core::DbError>{ row_res.error() };
+                    co_return;
+                }
+                co_yield std::move(*row_res);
+            }
+        }
+
         [[nodiscard]] Core::DbError map_sqlite_error(std::string_view msg) const
         {
             return detail::map_sqlite_db_error(db_, msg);
@@ -3064,6 +3168,7 @@ export namespace DAL
         sqlite3* db_{ nullptr };
         bool is_open_{ false };
         mutable std::move_only_function<void(std::string_view sql, std::chrono::nanoseconds elapsed)> query_tracer_{};
+        mutable std::vector<detail::SQLiteStatement*> active_cursors_{};
     };
 
 } // namespace DAL

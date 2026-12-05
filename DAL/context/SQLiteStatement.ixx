@@ -46,42 +46,65 @@ export namespace DAL
             !std::is_same_v<std::remove_cvref_t<T>, wchar_t> && !std::is_same_v<std::remove_cvref_t<T>, char8_t> &&
             !std::is_same_v<std::remove_cvref_t<T>, char16_t> && !std::is_same_v<std::remove_cvref_t<T>, char32_t>;
 
+        [[nodiscard]] inline Core::DbError map_sqlite_db_error_with_codes(int primary_code, int ext_code, std::string_view msg)
+        {
+            const int effective_ext =
+                (ext_code != SQLITE_OK && ext_code != SQLITE_ROW && ext_code != SQLITE_DONE) ? ext_code : primary_code;
+            if (effective_ext != SQLITE_OK && effective_ext != SQLITE_ROW && effective_ext != SQLITE_DONE)
+            {
+                Core::DbError err = Core::DbError::unknown(std::string(msg));
+                if (effective_ext == SQLITE_CONSTRAINT_UNIQUE || effective_ext == SQLITE_CONSTRAINT_PRIMARYKEY)
+                {
+                    err = Core::DbError::duplicate_key(std::string(msg));
+                }
+                else
+                {
+                    const int eff_primary = effective_ext & 0xFF;
+                    switch (eff_primary)
+                    {
+                    case SQLITE_CONSTRAINT:
+                        err = Core::DbError::constraint_violation(std::string(msg));
+                        break;
+                    case SQLITE_BUSY:
+                    case SQLITE_LOCKED:
+                    case SQLITE_CANTOPEN:
+                    case SQLITE_IOERR:
+                        err = Core::DbError::connection_error(std::string(msg));
+                        break;
+                    default:
+                        err = Core::DbError::map_from_message(msg);
+                        break;
+                    }
+                }
+                err.native_code = effective_ext;
+                return err;
+            }
+            return Core::DbError::map_from_message(msg);
+        }
+
         [[nodiscard]] inline Core::DbError map_sqlite_db_error(sqlite3* db, std::string_view msg)
         {
             if (db != nullptr)
             {
+                // Capture native SQLite error codes immediately before any string allocations.
+                const int primary_code = sqlite3_errcode(db);
                 const int ext_code = sqlite3_extended_errcode(db);
-                if (ext_code != SQLITE_OK && ext_code != SQLITE_ROW && ext_code != SQLITE_DONE)
-                {
-                    Core::DbError err = Core::DbError::unknown(std::string(msg));
-                    if (ext_code == SQLITE_CONSTRAINT_UNIQUE || ext_code == SQLITE_CONSTRAINT_PRIMARYKEY)
-                    {
-                        err = Core::DbError::duplicate_key(std::string(msg));
-                    }
-                    else
-                    {
-                        const int primary_code = ext_code & 0xFF;
-                        switch (primary_code)
-                        {
-                        case SQLITE_CONSTRAINT:
-                            err = Core::DbError::constraint_violation(std::string(msg));
-                            break;
-                        case SQLITE_BUSY:
-                        case SQLITE_LOCKED:
-                        case SQLITE_CANTOPEN:
-                        case SQLITE_IOERR:
-                            err = Core::DbError::connection_error(std::string(msg));
-                            break;
-                        default:
-                            err = Core::DbError::map_from_message(msg);
-                            break;
-                        }
-                    }
-                    err.native_code = ext_code;
-                    return err;
-                }
+                return map_sqlite_db_error_with_codes(primary_code, ext_code, msg);
             }
             return Core::DbError::map_from_message(msg);
+        }
+
+        [[nodiscard]] inline Core::DbError map_sqlite_db_error(sqlite3* db)
+        {
+            if (db == nullptr)
+            {
+                return Core::DbError::connection_error("SQLite database handle is null");
+            }
+            const int primary_code = sqlite3_errcode(db);
+            const int ext_code = sqlite3_extended_errcode(db);
+            const char* raw_msg = sqlite3_errmsg(db);
+            return map_sqlite_db_error_with_codes(
+                primary_code, ext_code, raw_msg != nullptr ? std::string_view{ raw_msg } : std::string_view{});
         }
 
         [[nodiscard]] constexpr bool is_valid_sql_identifier(std::string_view name) noexcept

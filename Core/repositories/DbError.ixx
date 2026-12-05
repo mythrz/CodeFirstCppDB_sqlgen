@@ -11,7 +11,8 @@ export namespace Core
         DuplicateKey,
         ConnectionError,
         ConstraintViolation,
-        ConcurrencyConflict
+        ConcurrencyConflict,
+        VersionExhausted
     };
 
     struct DbError
@@ -45,6 +46,8 @@ export namespace Core
                 return "ConstraintViolation";
             case DbErrorCode::ConcurrencyConflict:
                 return "ConcurrencyConflict";
+            case DbErrorCode::VersionExhausted:
+                return "VersionExhausted";
             }
             return "Unknown";
         }
@@ -92,6 +95,11 @@ export namespace Core
         [[nodiscard]] static DbError concurrency_conflict(std::string msg = "Optimistic concurrency conflict")
         {
             return create(DbErrorCode::ConcurrencyConflict, std::move(msg));
+        }
+
+        [[nodiscard]] static DbError version_exhausted(std::string msg = "Optimistic concurrency version counter exhausted")
+        {
+            return create(DbErrorCode::VersionExhausted, std::move(msg));
         }
 
         [[nodiscard]] static DbError unknown(std::string msg = "Unknown database error")
@@ -161,6 +169,9 @@ struct std::formatter<Core::DbErrorCode> : std::formatter<std::string_view>
             break;
         case Core::DbErrorCode::ConcurrencyConflict:
             name = "ConcurrencyConflict";
+            break;
+        case Core::DbErrorCode::VersionExhausted:
+            name = "VersionExhausted";
             break;
         }
         return std::formatter<std::string_view>::format(name, ctx);

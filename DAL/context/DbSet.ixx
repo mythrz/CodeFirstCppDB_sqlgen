@@ -987,11 +987,7 @@ export namespace DAL
 
         [[nodiscard]] std::generator<std::expected<Domain, Core::DbError>> stream() const
         {
-            auto q = query();
-            for (auto&& row : q.stream())
-            {
-                co_yield std::move(row);
-            }
+            return query().stream();
         }
 
         // C++26 P2996 Reflected Member NTTP forwarding overloads (e.g. db.books.where_equal<^^Book::title>(...))
