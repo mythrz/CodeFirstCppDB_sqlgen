@@ -2852,6 +2852,18 @@ namespace
             EXPECT_EQ(pool->size(), 0u);
             EXPECT_EQ(pool->available(), 0u);
         }
+
+        // 4. Unsatisfiable max_size returns unexpected DbError instead of throwing
+        {
+            const auto dbPath = std::filesystem::temp_directory_path() / "codefirst_o2_huge_reserve_test.db";
+            DAL::SQLitePoolOptions hugeOpts{};
+            hugeOpts.min_size = 0;
+            hugeOpts.max_size = std::numeric_limits<std::size_t>::max();
+            auto res = DAL::SQLiteConnectionPool::create(dbPath, hugeOpts);
+            ASSERT_FALSE(res.has_value());
+            EXPECT_TRUE(
+                res.error().code == Core::DbErrorCode::ConstraintViolation || res.error().code == Core::DbErrorCode::ConnectionError);
+        }
     }
 
     // =========================================================================

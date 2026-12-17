@@ -193,6 +193,105 @@ jobs:
           cmake --build /tmp/cf_no_legacy_consumer/build -j 2
           /tmp/cf_no_legacy_consumer/build/no_legacy_app
 
+      - name: Verify embedded CODEFIRST_ENABLE_CONTRACTS respects host variables (O6)
+        run: |
+          set -euo pipefail
+          # Fixture 1: Normal-variable-only parent (no cache entry created across 2 configures)
+          rm -rf /tmp/cf_o6_case1
+          mkdir -p /tmp/cf_o6_case1
+          cat <<'EOF' > /tmp/cf_o6_case1/CMakeLists.txt
+          cmake_minimum_required(VERSION 4.5)
+          project(o6_case1 LANGUAGES CXX)
+          set(CODEFIRST_BUILD_TESTS OFF)
+          set(CODEFIRST_BUILD_EXAMPLES OFF)
+          set(CODEFIRST_INCLUDE_SAMPLES OFF)
+          set(CODEFIRST_INSTALL OFF)
+          set(CODEFIRST_ENABLE_CONTRACTS DEBUG_PROFILE)
+          add_subdirectory("${REPO_DIR}" codefirst_dep EXCLUDE_FROM_ALL)
+          get_property(_exists CACHE CODEFIRST_ENABLE_CONTRACTS PROPERTY VALUE DEFINED)
+          if(_exists)
+              message(FATAL_ERROR "O6 case 1 failed: subproject created CACHE entry CODEFIRST_ENABLE_CONTRACTS")
+          endif()
+          EOF
+          cmake -S /tmp/cf_o6_case1 -B /tmp/cf_o6_case1/build -G Ninja -DREPO_DIR="$GITHUB_WORKSPACE"
+          cmake -S /tmp/cf_o6_case1 -B /tmp/cf_o6_case1/build -G Ninja -DREPO_DIR="$GITHUB_WORKSPACE"
+
+          # Fixture 2: Pre-existing host cache entry shadowed by normal variable (cache untouched across 2 configures)
+          rm -rf /tmp/cf_o6_case2
+          mkdir -p /tmp/cf_o6_case2
+          cat <<'EOF' > /tmp/cf_o6_case2/CMakeLists.txt
+          cmake_minimum_required(VERSION 4.5)
+          project(o6_case2 LANGUAGES CXX)
+          set(CODEFIRST_BUILD_TESTS OFF)
+          set(CODEFIRST_BUILD_EXAMPLES OFF)
+          set(CODEFIRST_INCLUDE_SAMPLES OFF)
+          set(CODEFIRST_INSTALL OFF)
+          set(CODEFIRST_ENABLE_CONTRACTS "ON" CACHE STRING "host-help")
+          set_property(CACHE CODEFIRST_ENABLE_CONTRACTS PROPERTY STRINGS ON OFF CUSTOM)
+          mark_as_advanced(CLEAR CODEFIRST_ENABLE_CONTRACTS)
+          set(CODEFIRST_ENABLE_CONTRACTS "OFF")
+          add_subdirectory("${REPO_DIR}" codefirst_dep EXCLUDE_FROM_ALL)
+          get_property(_val CACHE CODEFIRST_ENABLE_CONTRACTS PROPERTY VALUE)
+          get_property(_help CACHE CODEFIRST_ENABLE_CONTRACTS PROPERTY HELPSTRING)
+          get_property(_strings CACHE CODEFIRST_ENABLE_CONTRACTS PROPERTY STRINGS)
+          get_property(_adv CACHE CODEFIRST_ENABLE_CONTRACTS PROPERTY ADVANCED)
+          if(NOT "${_val}" STREQUAL "ON")
+              message(FATAL_ERROR "O6 case 2 failed: cache VALUE mutated to '${_val}'")
+          endif()
+          if(NOT "${_help}" STREQUAL "host-help")
+              message(FATAL_ERROR "O6 case 2 failed: cache HELPSTRING mutated to '${_help}'")
+          endif()
+          if(NOT "${_strings}" STREQUAL "ON;OFF;CUSTOM")
+              message(FATAL_ERROR "O6 case 2 failed: cache STRINGS mutated to '${_strings}'")
+          endif()
+          if(_adv)
+              message(FATAL_ERROR "O6 case 2 failed: cache ADVANCED mutated to '${_adv}'")
+          endif()
+          EOF
+          cmake -S /tmp/cf_o6_case2 -B /tmp/cf_o6_case2/build -G Ninja -DREPO_DIR="$GITHUB_WORKSPACE"
+          cmake -S /tmp/cf_o6_case2 -B /tmp/cf_o6_case2/build -G Ninja -DREPO_DIR="$GITHUB_WORKSPACE"
+
+      - name: Verify compile-time composite_index token rejection (O7)
+        run: |
+          set -euo pipefail
+          check_compile_fail() {
+            local label="$1"
+            local cols_csv="$2"
+            local expected_diag="$3"
+            cat <<EOF > /tmp/cf_no_legacy_consumer/main.cpp
+          import std;
+          import codefirst.dal;
+          struct Base {
+              [[= DAL::Schema::primary_key{}]] int id = 0;
+              [[= DAL::Schema::column("display_name")]] std::string m_rawName;
+          };
+          struct [[= DAL::Schema::table("BadModels")]]
+          [[= DAL::Schema::composite_index("idx_bad", "${cols_csv}", false)]] BadModel : Base {
+              int level = 1;
+              [[= DAL::Schema::ignore{}]] std::string transient_cache;
+          };
+          int main() {
+              using Dto = DAL::Schema::SchemaOf_t<BadModel>;
+              return static_cast<int>(Dto::composite_indexes.size());
+          }
+          EOF
+            local out
+            if out=$(cmake --build /tmp/cf_no_legacy_consumer/build --target no_legacy_app 2>&1); then
+              echo "FAIL [${label}]: expected compilation failure, but build succeeded"
+              exit 1
+            fi
+            if ! grep -Fq "${expected_diag}" <<< "${out}"; then
+              echo "FAIL [${label}]: expected diagnostic '${expected_diag}' not found in output:"
+              echo "${out}"
+              exit 1
+            fi
+            echo "PASS [${label}]: rejected with '${expected_diag}'"
+          }
+          check_compile_fail "typo" "display_nam, level" "unknown column"
+          check_compile_fail "ignored_field" "transient_cache, level" "unknown column"
+          check_compile_fail "old_member_name" "m_rawName, level" "unknown column"
+          check_compile_fail "empty_token" "display_name,,level" "empty column token"
+
       - name: Verify external add_subdirectory multi-module consumer (legacy aliases ON)
         run: |
           mkdir -p /tmp/cf_subdir_consumer

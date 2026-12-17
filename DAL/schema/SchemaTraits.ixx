@@ -1114,31 +1114,7 @@ export namespace DAL::Schema
                         field_type });
             }
 
-            std::string_view col_name = std::meta::identifier_of(m);
-            constexpr auto col_anns = std::define_static_array(std::meta::annotations_of_with_type(m, ^^column));
-            if constexpr (col_anns.size() > 1)
-            {
-                throw std::invalid_argument("Field cannot have multiple [[=DAL::Schema::column]] annotations");
-            }
-            if constexpr (!col_anns.empty())
-            {
-                col_name = std::string_view{ std::meta::extract<column>(col_anns[0]).name };
-                if (col_name.empty() || col_name.find('"') != std::string_view::npos)
-                {
-                    throw std::invalid_argument("[[=DAL::Schema::column]] name must be non-empty and contain no double quotes");
-                }
-            }
-            else
-            {
-                if (col_name.size() > 2 && (col_name.starts_with("m_") || col_name.starts_with("M_")))
-                {
-                    col_name.remove_prefix(2);
-                }
-                if (col_name.ends_with("_") && col_name.size() > 1)
-                {
-                    col_name.remove_suffix(1);
-                }
-            }
+            const std::string_view col_name = persisted_column_name_of(m);
 
             std::string safe_col_name;
             safe_col_name.reserve(col_name.size());

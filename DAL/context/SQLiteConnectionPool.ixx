@@ -160,7 +160,18 @@ export namespace DAL
             }
 
             auto pool = std::make_shared<SQLiteConnectionPool>(PrivateTag{}, std::move(path), std::move(options));
-            pool->idle_.reserve(pool->options_.max_size);
+            try
+            {
+                pool->idle_.reserve(pool->options_.max_size);
+            } catch (const std::length_error&)
+            {
+                return std::unexpected<Core::DbError>{ Core::DbError::constraint_violation(
+                    "SQLitePoolOptions::max_size exceeds maximum supported pool capacity") };
+            } catch (const std::bad_alloc&)
+            {
+                return std::unexpected<Core::DbError>{ Core::DbError::connection_error(
+                    "Failed to reserve SQLiteConnectionPool idle slot capacity") };
+            }
             for (std::size_t i = 0; i < pool->options_.min_size; ++i)
             {
                 auto conn_res = pool->open_connection();
