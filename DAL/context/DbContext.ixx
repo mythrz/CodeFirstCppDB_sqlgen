@@ -14,16 +14,26 @@ import :db_set;
 
 export namespace DAL
 {
+    struct IndexUniquenessDrift
+    {
+        std::string table;
+        std::string index;
+        bool expected_unique = false;
+        bool actual_unique = false;
+    };
+
     struct SchemaDriftReport
     {
         std::vector<std::string> missing_tables;
         std::vector<std::string> missing_columns;
         std::vector<std::string> extra_columns;
         std::vector<std::string> missing_indexes;
+        std::vector<IndexUniquenessDrift> changed_indexes;
 
         [[nodiscard]] bool is_clean() const noexcept
         {
-            return missing_tables.empty() && missing_columns.empty() && extra_columns.empty() && missing_indexes.empty();
+            return missing_tables.empty() && missing_columns.empty() && extra_columns.empty() && missing_indexes.empty() &&
+                changed_indexes.empty();
         }
     };
 
@@ -587,10 +597,10 @@ export namespace DAL
                             }
                             else
                             {
-                                std::set<std::string> live_idx_names;
+                                std::map<std::string, bool> live_idx_unique;
                                 for (const auto& ix : *live_idx_res)
                                 {
-                                    live_idx_names.insert(ix.name);
+                                    live_idx_unique.emplace(ix.name, ix.unique);
                                 }
                                 if constexpr (requires { DTO::field_ddl_meta; })
                                 {
@@ -603,9 +613,19 @@ export namespace DAL
                                             const std::string expected_idx = fm.has_index_name
                                                 ? std::string{ fm.index_name }
                                                 : std::format("idx_{}_{}", tname, std::meta::identifier_of(cm));
-                                            if (!live_idx_names.contains(expected_idx))
+                                            if (auto it = live_idx_unique.find(expected_idx); it == live_idx_unique.end())
                                             {
                                                 report.missing_indexes.push_back(std::format("{}.{}", tname, expected_idx));
+                                            }
+                                            else if (it->second != fm.index_unique)
+                                            {
+                                                report.changed_indexes.push_back(
+                                                    IndexUniquenessDrift{
+                                                        .table = tname,
+                                                        .index = expected_idx,
+                                                        .expected_unique = fm.index_unique,
+                                                        .actual_unique = it->second,
+                                                    });
                                             }
                                         }
                                         ++col_i;
@@ -616,9 +636,19 @@ export namespace DAL
                                     for (const auto& ci : DTO::composite_indexes)
                                     {
                                         const std::string expected_idx{ ci.name };
-                                        if (!live_idx_names.contains(expected_idx))
+                                        if (auto it = live_idx_unique.find(expected_idx); it == live_idx_unique.end())
                                         {
                                             report.missing_indexes.push_back(std::format("{}.{}", tname, expected_idx));
+                                        }
+                                        else if (it->second != ci.unique)
+                                        {
+                                            report.changed_indexes.push_back(
+                                                IndexUniquenessDrift{
+                                                    .table = tname,
+                                                    .index = expected_idx,
+                                                    .expected_unique = ci.unique,
+                                                    .actual_unique = it->second,
+                                                });
                                         }
                                     }
                                 }
@@ -813,24 +843,135 @@ export namespace DAL
                             target_version)) };
                 }
 
-                if (auto ec_res = self.ensure_created(); !ec_res)
+                if (current_version == target_version)
                 {
-                    return ec_res;
-                }
-
-                if (current_version < target_version)
-                {
-                    using FnResult = std::invoke_result_t<Fn, std::int32_t, std::int32_t>;
-                    if constexpr (std::is_void_v<FnResult>)
+                    if (auto ec_res = self.ensure_created(); !ec_res)
                     {
-                        std::invoke(std::forward<Fn>(migration_fn), current_version, target_version);
+                        return ec_res;
+                    }
+                }
+                else
+                {
+                    using DerivedType = std::remove_cvref_t<Self>;
+                    static constexpr auto dbset_members = dbset_members_of<DerivedType>();
+                    static constexpr auto order = topological_dbset_order<DerivedType>();
+
+                    if constexpr (requires(const ConnectionHandle& c, std::string_view t) { c.table_exists_nocase(t); })
+                    {
+                        std::array<bool, order.size()> table_existed{};
+                        std::expected<void, Core::DbError> prep_res{};
+
+                        std::size_t pos = 0;
+                        template for (constexpr std::size_t idx : order)
+                        {
+                            if (prep_res)
+                            {
+                                constexpr auto m = dbset_members[idx];
+                                using RawMemberType = [:std::meta::type_of(m):];
+                                using DTO = typename std::remove_cvref_t<RawMemberType>::DTOType;
+                                auto ex_res = self.conn_->table_exists_nocase(std::string_view{ DTO::tablename });
+                                if (!ex_res)
+                                {
+                                    prep_res = std::unexpected<Core::DbError>{ ex_res.error() };
+                                }
+                                else
+                                {
+                                    table_existed[pos] = *ex_res;
+                                }
+                            }
+                            ++pos;
+                        }
+                        if (!prep_res)
+                        {
+                            return prep_res;
+                        }
+
+                        // Create absent base tables (in FK topological order) before invoking migration_fn.
+                        pos = 0;
+                        template for (constexpr std::size_t idx : order)
+                        {
+                            if (prep_res && !table_existed[pos])
+                            {
+                                constexpr auto m = dbset_members[idx];
+                                using RawMemberType = [:std::meta::type_of(m):];
+                                using DTO = typename std::remove_cvref_t<RawMemberType>::DTOType;
+                                prep_res = self.conn_->template ensure_table_only_created<DTO>();
+                            }
+                            ++pos;
+                        }
+                        if (!prep_res)
+                        {
+                            return prep_res;
+                        }
+
+                        // Create declared indexes for newly created (absent) tables before invoking migration_fn.
+                        pos = 0;
+                        template for (constexpr std::size_t idx : order)
+                        {
+                            if (prep_res && !table_existed[pos])
+                            {
+                                constexpr auto m = dbset_members[idx];
+                                using RawMemberType = [:std::meta::type_of(m):];
+                                using DTO = typename std::remove_cvref_t<RawMemberType>::DTOType;
+                                prep_res = self.conn_->template ensure_table_indexes_created<DTO>();
+                            }
+                            ++pos;
+                        }
+                        if (!prep_res)
+                        {
+                            return prep_res;
+                        }
+
+                        using FnResult = std::invoke_result_t<Fn, std::int32_t, std::int32_t>;
+                        if constexpr (std::is_void_v<FnResult>)
+                        {
+                            std::invoke(std::forward<Fn>(migration_fn), current_version, target_version);
+                        }
+                        else
+                        {
+                            auto mig_res = std::invoke(std::forward<Fn>(migration_fn), current_version, target_version);
+                            if (!mig_res)
+                            {
+                                return mig_res;
+                            }
+                        }
+
+                        // Create declared secondary indexes for pre-existing tables after migration_fn completes.
+                        pos = 0;
+                        template for (constexpr std::size_t idx : order)
+                        {
+                            if (prep_res && table_existed[pos])
+                            {
+                                constexpr auto m = dbset_members[idx];
+                                using RawMemberType = [:std::meta::type_of(m):];
+                                using DTO = typename std::remove_cvref_t<RawMemberType>::DTOType;
+                                prep_res = self.conn_->template ensure_table_indexes_created<DTO>();
+                            }
+                            ++pos;
+                        }
+                        if (!prep_res)
+                        {
+                            return prep_res;
+                        }
                     }
                     else
                     {
-                        auto mig_res = std::invoke(std::forward<Fn>(migration_fn), current_version, target_version);
-                        if (!mig_res)
+                        if (auto ec_res = self.ensure_created(); !ec_res)
                         {
-                            return mig_res;
+                            return ec_res;
+                        }
+                        using FnResult = std::invoke_result_t<Fn, std::int32_t, std::int32_t>;
+                        if constexpr (std::is_void_v<FnResult>)
+                        {
+                            std::invoke(std::forward<Fn>(migration_fn), current_version, target_version);
+                        }
+                        else
+                        {
+                            auto mig_res = std::invoke(std::forward<Fn>(migration_fn), current_version, target_version);
+                            if (!mig_res)
+                            {
+                                return mig_res;
+                            }
                         }
                     }
 

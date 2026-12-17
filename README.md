@@ -110,7 +110,7 @@ For encapsulated domain entities with strong IDs, separate DTOs, and repository 
   - Parenthesized boolean groups (`where_group` / `or_where_group`), case-insensitive & negated pattern predicates (`where_iequal`, `where_icontains`, `where_not_contains`, `where_not_starts_with`, `where_not_ends_with`), `try_single()` / `try_single_or_default()`, and `GROUP BY` aggregations (`group_by<Col>().try_count()` / `try_sum` / `try_avg` / `try_min` / `try_max`).
   - Bulk `remove_where()` / `update_where()` (and `remove_where_equal` / `update_where_equal`) return `std::expected<std::size_t, Core::DbError>` with the exact affected row count.
   - Typed ad-hoc SQL hydration (`db.query_as<SummaryRow>(sql, args...)` and `db.stream_as<SummaryRow>(...)`), lazy C++23/26 `std::generator` row streaming (`query.stream()`), and single-query `db.join<Child, Parent>()` / `db.left_join<Child, Parent>()`.
-- **Migrations, Schema Introspection & Operations:** Declarative `db.migrate(steps)` runner, `db.generate_schema_sql()`, `db.verify_schema()` drift detection (`missing_tables`, `missing_columns`, `extra_columns`, `missing_indexes`), `SQLiteConnection::connect(std::filesystem::path, opts)`, `open_in_memory()`, `backup_to()`, `checkpoint_wal()`, `vacuum()`, `integrity_check()`, and parameterized SQL template tracing via `SQLiteConnectionOptions::on_query` / `set_query_tracer(...)`.
+- **Migrations, Schema Introspection & Operations:** Declarative `db.migrate(steps)` / `db.migrate_to(version, fn)` runner (creates absent tables and their indexes before running the migration callback, while deferring secondary index creation on pre-existing tables until after the callback succeeds so `ALTER TABLE` / backfill steps can add newly indexed columns), `db.generate_schema_sql()`, `db.verify_schema()` drift detection (`missing_tables`, `missing_columns`, `extra_columns`, `missing_indexes`, `changed_indexes`), `SQLiteConnection::connect(std::filesystem::path, opts)`, `open_in_memory()`, `backup_to()`, `checkpoint_wal()`, `vacuum()`, `integrity_check()`, and parameterized SQL template tracing via `SQLiteConnectionOptions::on_query` / `set_query_tracer(...)`.
 
 ## Module Names & Legacy Aliases
 
@@ -164,7 +164,7 @@ target_link_libraries(my_app PRIVATE CodeFirstCppDB::Core CodeFirstCppDB::DAL)
 | --- | --- | --- |
 | `CODEFIRST_LEGACY_MODULE_ALIASES` | `ON` | Exports deprecated `core` / `dal` / `samples` shims re-exporting `codefirst.*`. Set `OFF` to avoid module-name collisions. |
 | `CODEFIRST_ENABLE_STACKTRACE` | `ON` | Captures up to 8 `std::stacktrace` frames in `Core::DbError` in `Debug` builds (`libstdc++exp` is linked `PRIVATE` only when `ON` in `Debug`). Queryable at runtime via `Core::DbError::is_stacktrace_enabled()`. |
-| `CODEFIRST_ENABLE_CONTRACTS` | `OFF` | Enables enforced C++26 P2900 `pre(...)` checks (`-fcontracts`, defining `CODEFIRST_CONTRACTS_ENFORCED`). When `OFF`, GCC compiles with `-fcontract-evaluation-semantic=ignore` and runtime `std::expected` guards remain active. |
+| `CODEFIRST_ENABLE_CONTRACTS` | `OFF` | Enables enforced C++26 P2900 `pre(...)` checks (`OFF`, `ON`, or `DEBUG_PROFILE`; defines `CODEFIRST_CONTRACTS_ENFORCED`). When embedded via `add_subdirectory`/`FetchContent`, respects host-owned variables without creating or mutating CMake cache entries. |
 | `CODEFIRST_SQLITE_TARGET` | `""` | Injects a host-provided CMake SQLite target instead of calling `find_package(SQLite3)`. Must not conflict with an unrelated pre-existing `SQLite3::SQLite3` or `SQLite::SQLite3` target. |
 | `CODEFIRST_INSTALL` | `OFF` | Installs libraries, module sources, CMake package config, `LICENSE`, and third-party MIT notices (`LICENSE.sqlgen`, `LICENSE.reflect-cpp`, `LICENSE.yyjson`). |
 
@@ -221,7 +221,7 @@ if (auto res = db.save_changes(); !res)
 
 > **Important:** Individual `DAL::DbContextBase`, `DAL::DbSet`, and `DAL::SQLiteConnection` instances are **not thread-safe**; never share a single `DbContext` or `SQLiteConnection` across concurrent threads.
 
-For multi-threaded applications (HTTP servers, worker pools, background jobs), use the built-in thread-safe **`DAL::SQLiteConnectionPool`**, which enables WAL mode and busy timeouts by default, manages bounded RAII connection leases (`PooledConnection`, automatically rolling back any leaked transaction on return), and exposes `pool->with_context<MyContext>([](MyContext& db) { ... })`:
+For multi-threaded applications (HTTP servers, worker pools, background jobs), use the built-in thread-safe **`DAL::SQLiteConnectionPool`**, which enables WAL mode and busy timeouts by default, manages bounded RAII connection leases (`PooledConnection`, automatically rolling back any leaked transaction on return and retiring handles whose rollback fails), rejects `max_size > 1` for literal `":memory:"` (use `max_size = 1` or a file-backed database), and exposes `pool->with_context<MyContext>([](MyContext& db) { ... })`. For lazy streaming on a pooled connection, `lease.connection()->stream_as<Row>(...)` borrows the lease (keep the `PooledConnection` or an aliasing `shared_ptr` alive), while streams that escape the lease scope should construct a `DbContext` from `lease.connection()` and call `ctx.stream_as<Row>(...)`:
 
 ```cpp
 auto pool = DAL::SQLiteConnectionPool::create("app.db", { .min_size = 2, .max_size = 8 });

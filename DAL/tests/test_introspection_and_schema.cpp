@@ -1563,4 +1563,319 @@ namespace
         EXPECT_EQ(bakAcc->email, "SECRET_EMAIL_DO_NOT_TRACE@example.com");
         EXPECT_EQ(bakAcc->balance, 500);
     }
+
+    // =========================================================================
+    // O1: Migration ordering for populated tables vs new tables & secondary indexes
+    // =========================================================================
+    struct[[= DAL::Schema::table("Players")]][[= DAL::Schema::composite_index("ux_players_email_score", "email, score", true)]] O1PlayerV2
+    {
+        [[= DAL::Schema::primary_key{}]] int id = 0;
+        std::string name;
+        [[= DAL::Schema::index{}]] std::string email;
+        int score = 0;
+    };
+
+    struct[[= DAL::Schema::table("PlayerBadges")]] O1PlayerBadge
+    {
+        [[= DAL::Schema::primary_key{}]] int id = 0;
+        [[= DAL::Schema::index{}]] int player_id = 0;
+        std::string badge;
+    };
+
+    class O1MigrationContext : public DAL::DbContextBase<DAL::SQLiteConnection>
+    {
+    public:
+        using DAL::DbContextBase<DAL::SQLiteConnection>::DbContextBase;
+        Set<O1PlayerV2> players{ this };
+        Set<O1PlayerBadge> badges{ this };
+    };
+
+    TEST(IntrospectionAndSchemaTest, O1MigratePopulatedTableBeforeCreatingSecondaryIndexes)
+    {
+        // 1. Populated v1 DB with lowercase "players" table missing v2 indexed columns
+        {
+            auto connRes = DAL::SQLiteConnection::open_in_memory();
+            ASSERT_TRUE(connRes.has_value());
+            auto conn = *connRes;
+
+            ASSERT_TRUE(conn->execute_raw("CREATE TABLE \"players\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"name\" TEXT NOT NULL);")
+                            .has_value());
+            ASSERT_TRUE(conn->execute_raw("INSERT INTO \"players\" (\"name\") VALUES ('Alice'), ('Bob');").has_value());
+            ASSERT_TRUE(conn->set_user_version(1).has_value());
+
+            O1MigrationContext db(conn);
+            int callback_calls = 0;
+            auto migRes = db.migrate_to(
+                2,
+                [&](std::int32_t from_v, std::int32_t to_v) -> std::expected<void, Core::DbError>
+                {
+                    ++callback_calls;
+                    EXPECT_EQ(from_v, 1);
+                    EXPECT_EQ(to_v, 2);
+                    // Absent table PlayerBadges must already exist and be usable inside migration_fn
+                    if (auto r = db.execute_raw("ALTER TABLE \"players\" ADD COLUMN \"email\" TEXT NOT NULL DEFAULT '';"); !r)
+                    {
+                        return r;
+                    }
+                    if (auto r = db.execute_raw("ALTER TABLE \"players\" ADD COLUMN \"score\" INTEGER NOT NULL DEFAULT 0;"); !r)
+                    {
+                        return r;
+                    }
+                    if (auto r =
+                            db.execute_raw("UPDATE \"players\" SET \"email\" = lower(\"name\") || '@example.com', \"score\" = id * 10;");
+                        !r)
+                    {
+                        return r;
+                    }
+                    return db.execute_raw("INSERT INTO \"PlayerBadges\" (\"player_id\", \"badge\") VALUES (1, 'founder');");
+                });
+            ASSERT_TRUE(migRes.has_value()) << migRes.error().to_string();
+            EXPECT_EQ(callback_calls, 1);
+            EXPECT_EQ(db.try_user_version().value_or(-1), 2);
+
+            auto rows = db.players.order_by<"id">().to_vector();
+            ASSERT_EQ(rows.size(), 2u);
+            EXPECT_EQ(rows[0].email, "alice@example.com");
+            EXPECT_EQ(rows[1].email, "bob@example.com");
+            EXPECT_EQ(db.badges.count(), 1u);
+
+            // Idempotent rerun skips callback
+            auto rerunRes = db.migrate_to(
+                2,
+                [&](std::int32_t, std::int32_t) -> std::expected<void, Core::DbError>
+                {
+                    ++callback_calls;
+                    return {};
+                });
+            ASSERT_TRUE(rerunRes.has_value());
+            EXPECT_EQ(callback_calls, 1);
+        }
+
+        // 2. Same scenario via migrate(steps)
+        {
+            auto connRes = DAL::SQLiteConnection::open_in_memory();
+            ASSERT_TRUE(connRes.has_value());
+            auto conn = *connRes;
+            ASSERT_TRUE(conn->execute_raw("CREATE TABLE \"players\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"name\" TEXT NOT NULL);")
+                            .has_value());
+            ASSERT_TRUE(conn->execute_raw("INSERT INTO \"players\" (\"name\") VALUES ('Carol');").has_value());
+            ASSERT_TRUE(conn->set_user_version(1).has_value());
+
+            O1MigrationContext db(conn);
+            std::vector<DAL::MigrationStep> steps;
+            steps.push_back(DAL::MigrationStep{ .version = 1, .name = "v1_init", .up = {} });
+            steps.push_back(
+                DAL::MigrationStep{
+                    .version = 2,
+                    .name = "v2_add_email_score",
+                    .up = [&]() -> std::expected<void, Core::DbError>
+                    {
+                        if (auto r = db.execute_raw("ALTER TABLE \"players\" ADD COLUMN \"email\" TEXT NOT NULL DEFAULT '';"); !r)
+                        {
+                            return r;
+                        }
+                        if (auto r = db.execute_raw("ALTER TABLE \"players\" ADD COLUMN \"score\" INTEGER NOT NULL DEFAULT 0;"); !r)
+                        {
+                            return r;
+                        }
+                        return db.execute_raw("UPDATE \"players\" SET \"email\" = 'carol@example.com', \"score\" = 99;");
+                    } });
+            auto applied = db.migrate(steps);
+            ASSERT_TRUE(applied.has_value()) << applied.error().to_string();
+            EXPECT_EQ(*applied, 1u);
+            EXPECT_EQ(db.try_user_version().value_or(-1), 2);
+            auto carol = db.players.find(1);
+            ASSERT_TRUE(carol.has_value());
+            EXPECT_EQ(carol->email, "carol@example.com");
+        }
+
+        // 3. Fresh v0 DB: tables & indexes created before callback
+        {
+            auto connRes = DAL::SQLiteConnection::open_in_memory();
+            ASSERT_TRUE(connRes.has_value());
+            O1MigrationContext db(*connRes);
+            auto migRes = db.migrate_to(
+                1,
+                [&](std::int32_t from_v, std::int32_t) -> std::expected<void, Core::DbError>
+                {
+                    EXPECT_EQ(from_v, 0);
+                    return db.players.add(O1PlayerV2{ 0, "Fresh", "fresh@example.com", 42 });
+                });
+            ASSERT_TRUE(migRes.has_value()) << migRes.error().to_string();
+            EXPECT_EQ(db.players.count(), 1u);
+            EXPECT_EQ(db.try_user_version().value_or(-1), 1);
+        }
+
+        // 4. Failure rollback: callback failure after ALTER TABLE & unique-index failure on duplicate legacy rows
+        {
+            auto connRes = DAL::SQLiteConnection::open_in_memory();
+            ASSERT_TRUE(connRes.has_value());
+            auto conn = *connRes;
+            ASSERT_TRUE(conn->execute_raw("CREATE TABLE \"Players\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"name\" TEXT NOT NULL);")
+                            .has_value());
+            ASSERT_TRUE(conn->execute_raw("INSERT INTO \"Players\" (\"name\") VALUES ('Dup1'), ('Dup2');").has_value());
+            ASSERT_TRUE(conn->set_user_version(1).has_value());
+
+            O1MigrationContext db(conn);
+
+            // 4a: Callback fails after ALTER TABLE
+            auto failCb = db.migrate_to(
+                2,
+                [&](std::int32_t, std::int32_t) -> std::expected<void, Core::DbError>
+                {
+                    if (auto r = db.execute_raw("ALTER TABLE \"Players\" ADD COLUMN \"email\" TEXT NOT NULL DEFAULT '';"); !r)
+                    {
+                        return r;
+                    }
+                    return std::unexpected<Core::DbError>{ Core::DbError::unknown("simulated migration error") };
+                });
+            ASSERT_FALSE(failCb.has_value());
+            EXPECT_EQ(db.try_user_version().value_or(-1), 1);
+
+            // 4b: Unique composite index creation fails on duplicate (email, score) rows
+            auto failIdx = db.migrate_to(
+                2,
+                [&](std::int32_t, std::int32_t) -> std::expected<void, Core::DbError>
+                {
+                    if (auto r = db.execute_raw("ALTER TABLE \"Players\" ADD COLUMN \"email\" TEXT NOT NULL DEFAULT 'same@example.com';");
+                        !r)
+                    {
+                        return r;
+                    }
+                    return db.execute_raw("ALTER TABLE \"Players\" ADD COLUMN \"score\" INTEGER NOT NULL DEFAULT 7;");
+                });
+            ASSERT_FALSE(failIdx.has_value());
+            EXPECT_EQ(db.try_user_version().value_or(-1), 1);
+
+            // 4c: Corrected migration succeeds cleanly
+            auto okMig = db.migrate_to(
+                2,
+                [&](std::int32_t, std::int32_t) -> std::expected<void, Core::DbError>
+                {
+                    if (auto r = db.execute_raw("ALTER TABLE \"Players\" ADD COLUMN \"email\" TEXT NOT NULL DEFAULT '';"); !r)
+                    {
+                        return r;
+                    }
+                    if (auto r = db.execute_raw("ALTER TABLE \"Players\" ADD COLUMN \"score\" INTEGER NOT NULL DEFAULT 0;"); !r)
+                    {
+                        return r;
+                    }
+                    return db.execute_raw("UPDATE \"Players\" SET \"email\" = lower(\"name\") || '@example.com', \"score\" = id;");
+                });
+            ASSERT_TRUE(okMig.has_value()) << okMig.error().to_string();
+            EXPECT_EQ(db.try_user_version().value_or(-1), 2);
+            EXPECT_EQ(db.players.count(), 2u);
+        }
+
+        // 5. Caller-owned transaction: nested migration uses savepoint
+        {
+            auto connRes = DAL::SQLiteConnection::open_in_memory();
+            ASSERT_TRUE(connRes.has_value());
+            auto conn = *connRes;
+            ASSERT_TRUE(conn->execute_raw("CREATE TABLE \"OuterMarker\" (\"id\" INTEGER PRIMARY KEY);").has_value());
+            ASSERT_TRUE(conn->execute_raw("CREATE TABLE \"Players\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"name\" TEXT NOT NULL);")
+                            .has_value());
+            ASSERT_TRUE(conn->set_user_version(1).has_value());
+
+            O1MigrationContext db(conn);
+            ASSERT_TRUE(db.begin_transaction().has_value());
+            ASSERT_TRUE(db.execute_raw("INSERT INTO \"OuterMarker\" (\"id\") VALUES (1);").has_value());
+
+            // Failing nested migration unwinds only its savepoint, preserving OuterMarker
+            auto nestedFail = db.migrate_to(
+                2,
+                [&](std::int32_t, std::int32_t) -> std::expected<void, Core::DbError>
+                {
+                    return std::unexpected<Core::DbError>{ Core::DbError::unknown("nested fail") };
+                });
+            ASSERT_FALSE(nestedFail.has_value());
+            EXPECT_EQ(db.try_user_version().value_or(-1), 1);
+            auto markerRes = db.query_rows("SELECT id FROM \"OuterMarker\";");
+            ASSERT_TRUE(markerRes.has_value());
+            EXPECT_EQ(markerRes->rows.size(), 1u);
+
+            // Succeeding nested migration followed by outer rollback undoes everything
+            auto nestedOk = db.migrate_to(
+                2,
+                [&](std::int32_t, std::int32_t) -> std::expected<void, Core::DbError>
+                {
+                    if (auto r = db.execute_raw("ALTER TABLE \"Players\" ADD COLUMN \"email\" TEXT NOT NULL DEFAULT '';"); !r)
+                    {
+                        return r;
+                    }
+                    return db.execute_raw("ALTER TABLE \"Players\" ADD COLUMN \"score\" INTEGER NOT NULL DEFAULT 0;");
+                });
+            ASSERT_TRUE(nestedOk.has_value()) << nestedOk.error().to_string();
+            EXPECT_EQ(db.try_user_version().value_or(-1), 2);
+
+            ASSERT_TRUE(db.rollback().has_value());
+            EXPECT_EQ(db.try_user_version().value_or(-1), 1);
+        }
+    }
+
+    // =========================================================================
+    // O8: verify_schema() reports live index uniqueness drift
+    // =========================================================================
+    TEST(IntrospectionAndSchemaTest, O8VerifySchemaDetectsIndexUniquenessDrift)
+    {
+        auto connRes = DAL::SQLiteConnection::open_in_memory();
+        ASSERT_TRUE(connRes.has_value());
+        O1MigrationContext db(*connRes);
+        ASSERT_TRUE(db.ensure_created().has_value());
+
+        auto clean1 = db.verify_schema();
+        ASSERT_TRUE(clean1.has_value());
+        EXPECT_TRUE(clean1->is_clean());
+        EXPECT_TRUE(clean1->changed_indexes.empty());
+
+        // Replace unique composite index with non-unique, and non-unique single-column index with unique
+        ASSERT_TRUE(db.execute_raw("DROP INDEX \"ux_players_email_score\";").has_value());
+        ASSERT_TRUE(db.execute_raw("CREATE INDEX \"ux_players_email_score\" ON \"Players\" (\"email\", \"score\");").has_value());
+
+        ASSERT_TRUE(db.execute_raw("DROP INDEX \"idx_Players_email\";").has_value());
+        ASSERT_TRUE(db.execute_raw("CREATE UNIQUE INDEX \"idx_Players_email\" ON \"Players\" (\"email\");").has_value());
+
+        auto drifted = db.verify_schema();
+        ASSERT_TRUE(drifted.has_value());
+        EXPECT_FALSE(drifted->is_clean());
+        EXPECT_TRUE(drifted->missing_indexes.empty());
+        ASSERT_EQ(drifted->changed_indexes.size(), 2u);
+
+        bool sawComposite = false;
+        bool sawSingle = false;
+        for (const auto& d : drifted->changed_indexes)
+        {
+            if (d.index == "ux_players_email_score")
+            {
+                sawComposite = true;
+                EXPECT_EQ(d.table, "Players");
+                EXPECT_TRUE(d.expected_unique);
+                EXPECT_FALSE(d.actual_unique);
+            }
+            else if (d.index == "idx_Players_email")
+            {
+                sawSingle = true;
+                EXPECT_EQ(d.table, "Players");
+                EXPECT_FALSE(d.expected_unique);
+                EXPECT_TRUE(d.actual_unique);
+            }
+        }
+        EXPECT_TRUE(sawComposite);
+        EXPECT_TRUE(sawSingle);
+
+        // Dropping an index reports it in missing_indexes only (not changed_indexes)
+        ASSERT_TRUE(db.execute_raw("DROP INDEX \"ux_players_email_score\";").has_value());
+        auto dropped = db.verify_schema();
+        ASSERT_TRUE(dropped.has_value());
+        EXPECT_FALSE(dropped->is_clean());
+        EXPECT_EQ(dropped->missing_indexes.size(), 1u);
+        EXPECT_EQ(dropped->changed_indexes.size(), 1u);
+
+        // Restoring expected indexes makes verify_schema() clean again
+        ASSERT_TRUE(db.execute_raw("DROP INDEX \"idx_Players_email\";").has_value());
+        ASSERT_TRUE(db.ensure_created().has_value());
+        auto clean2 = db.verify_schema();
+        ASSERT_TRUE(clean2.has_value());
+        EXPECT_TRUE(clean2->is_clean());
+    }
 } // namespace

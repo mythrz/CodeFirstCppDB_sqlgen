@@ -445,8 +445,14 @@ export namespace DAL
             }
         }
 
+        struct TableDdlStatements
+        {
+            std::string create_table_sql;
+            std::vector<std::string> index_sqls;
+        };
+
         template<typename DTO>
-        [[nodiscard]] std::expected<std::vector<std::string>, Core::DbError> build_table_ddl_statements()
+        [[nodiscard]] std::expected<TableDdlStatements, Core::DbError> build_table_ddl_parts()
         {
             if (auto id_chk = validate_dto_ddl_identifiers<DTO>(); !id_chk)
             {
@@ -676,10 +682,24 @@ export namespace DAL
                 }
             }
 
+            return TableDdlStatements{
+                .create_table_sql = std::move(create_sql),
+                .index_sqls = std::move(post_stmts),
+            };
+        }
+
+        template<typename DTO>
+        [[nodiscard]] std::expected<std::vector<std::string>, Core::DbError> build_table_ddl_statements()
+        {
+            auto parts_res = build_table_ddl_parts<DTO>();
+            if (!parts_res)
+            {
+                return std::unexpected<Core::DbError>{ std::move(parts_res.error()) };
+            }
             std::vector<std::string> stmts;
-            stmts.reserve(1 + post_stmts.size());
-            stmts.push_back(std::move(create_sql));
-            for (auto& s : post_stmts)
+            stmts.reserve(1 + parts_res->index_sqls.size());
+            stmts.push_back(std::move(parts_res->create_table_sql));
+            for (auto& s : parts_res->index_sqls)
             {
                 stmts.push_back(std::move(s));
             }

@@ -864,10 +864,67 @@ export namespace DAL::Schema
         return meta;
     }
 
+    consteval bool ascii_iequals(std::string_view a, std::string_view b)
+    {
+        if (a.size() != b.size())
+        {
+            return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i)
+        {
+            const unsigned char ca = static_cast<unsigned char>(a[i]);
+            const unsigned char cb = static_cast<unsigned char>(b[i]);
+            const unsigned char la = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + ('a' - 'A')) : ca;
+            const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + ('a' - 'A')) : cb;
+            if (la != lb)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    consteval std::string_view persisted_column_name_of(std::meta::info m)
+    {
+        std::string_view col_name = std::meta::identifier_of(m);
+        auto col_anns = std::meta::annotations_of_with_type(m, ^^column);
+        if (col_anns.size() > 1)
+        {
+            throw std::invalid_argument("Field cannot have multiple [[=DAL::Schema::column]] annotations");
+        }
+        if (!col_anns.empty())
+        {
+            col_name = std::string_view{ std::meta::extract<column>(col_anns[0]).name };
+            if (col_name.empty() || col_name.find('"') != std::string_view::npos)
+            {
+                throw std::invalid_argument("[[=DAL::Schema::column]] name must be non-empty and contain no double quotes");
+            }
+        }
+        else
+        {
+            if (col_name.size() > 2 && (col_name.starts_with("m_") || col_name.starts_with("M_")))
+            {
+                col_name.remove_prefix(2);
+            }
+            if (col_name.ends_with("_") && col_name.size() > 1)
+            {
+                col_name.remove_suffix(1);
+            }
+        }
+        return col_name;
+    }
+
     template<typename Domain>
         requires(has_table_annotation<Domain>())
     consteval auto annotated_composite_indexes()
     {
+        static constexpr auto& dom_members = unchecked_members_v<Domain>;
+        std::array<std::string_view, dom_members.size()> persisted_cols{};
+        for (std::size_t c = 0; c < dom_members.size(); ++c)
+        {
+            persisted_cols[c] = persisted_column_name_of(dom_members[c]);
+        }
+
         static constexpr auto ci_anns = std::define_static_array(std::meta::annotations_of_with_type(^^Domain, ^^composite_index));
         std::array<CompositeIndexMeta, ci_anns.size()> result{};
         for (std::size_t i = 0; i < ci_anns.size(); ++i)
@@ -880,6 +937,50 @@ export namespace DAL::Schema
                 throw std::invalid_argument(
                     "[[=DAL::Schema::composite_index]] name and columns must be non-empty and contain no double quotes");
             }
+
+            std::size_t pos = 0;
+            while (pos <= cols.size())
+            {
+                std::size_t comma = pos;
+                while (comma < cols.size() && cols[comma] != ',')
+                {
+                    ++comma;
+                }
+                std::string_view token = (comma == cols.size()) ? cols.substr(pos) : cols.substr(pos, comma - pos);
+                while (!token.empty() && (token.front() == ' ' || token.front() == '\t'))
+                {
+                    token.remove_prefix(1);
+                }
+                while (!token.empty() && (token.back() == ' ' || token.back() == '\t'))
+                {
+                    token.remove_suffix(1);
+                }
+                if (token.empty())
+                {
+                    throw std::invalid_argument("[[=DAL::Schema::composite_index]] contains an empty column token");
+                }
+                bool found = false;
+                for (const std::string_view col : persisted_cols)
+                {
+                    if (ascii_iequals(token, col))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                {
+                    throw std::invalid_argument(
+                        std::string("[[=DAL::Schema::composite_index]] '") + std::string(n) + "' references unknown column '" +
+                        std::string(token) + "'");
+                }
+                if (comma == cols.size())
+                {
+                    break;
+                }
+                pos = comma + 1;
+            }
+
             result[i] = CompositeIndexMeta{ .name = ci.name, .columns_csv = ci.columns_csv, .unique = ci.unique };
         }
         return result;

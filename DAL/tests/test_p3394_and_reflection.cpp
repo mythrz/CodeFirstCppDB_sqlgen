@@ -767,4 +767,44 @@ namespace
         ASSERT_FALSE(notFoundRes.has_value());
         EXPECT_EQ(notFoundRes.error().code, Core::DbErrorCode::NotFound);
     }
+
+    // =========================================================================
+    // O7: Compile-time validation of composite_index column tokens
+    // =========================================================================
+    struct O7BaseEntity
+    {
+        [[= DAL::Schema::primary_key{}]] int id = 0;
+        [[= DAL::Schema::column("display_name")]] std::string m_rawName;
+    };
+
+    struct[[= DAL::Schema::table("O7Characters")]][[= DAL::Schema::composite_index("ux_o7_disp_lvl", " DISPLAY_NAME\t, level ", true)]]
+        O7Character : O7BaseEntity
+    {
+        int level = 1;
+        [[= DAL::Schema::ignore{}]] std::string transient_cache;
+    };
+
+    class O7Context : public DAL::DbContextBase<DAL::SQLiteConnection>
+    {
+    public:
+        using DAL::DbContextBase<DAL::SQLiteConnection>::DbContextBase;
+        Set<O7Character> characters{ this };
+    };
+
+    TEST(PhaseU1AnnotationsTest, O7CompositeIndexValidatesInheritedRenamedColumns)
+    {
+        auto connRes = DAL::SQLiteConnection::open_in_memory();
+        ASSERT_TRUE(connRes.has_value());
+        auto conn = *connRes;
+        O7Context db(conn);
+        ASSERT_TRUE(db.ensure_created().has_value());
+
+        auto infoRes = conn->query_rows("PRAGMA index_info(\"ux_o7_disp_lvl\");");
+        ASSERT_TRUE(infoRes.has_value()) << infoRes.error().to_string();
+        ASSERT_EQ(infoRes->rows.size(), 2u);
+        ASSERT_GE(infoRes->rows[0].cells.size(), 3u);
+        ASSERT_GE(infoRes->rows[1].cells.size(), 3u);
+        EXPECT_EQ(std::get<std::string>(infoRes->rows[0].cells[2]), "display_name");
+        EXPECT_EQ(std::get<std::string>(infoRes->rows[1].cells[2]), "level");
+    }
 } // namespace

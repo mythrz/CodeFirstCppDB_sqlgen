@@ -97,7 +97,11 @@ export namespace DAL
         }
 
         // Returns an aliasing shared_ptr that keeps the pool lease alive as long as
-        // any dependent DbContext, DbSet, DbQuery, or lazy std::generator stream holds it.
+        // any dependent DbContext, DbSet, or DbQuery holds it.
+        // Note: calling lease.connection()->stream_as<Row>(...) borrows the lease, so the
+        // caller must keep the PooledConnection (or an aliasing shared_ptr copy) alive for
+        // the lifetime of the generator. For streams that escape the lease scope, construct
+        // a DbContext from lease.connection() and call ctx.stream_as<Row>(...) instead.
         [[nodiscard]] std::shared_ptr<SQLiteConnection> connection() const noexcept
         {
             if (!lease_ || !lease_->conn)
@@ -148,8 +152,15 @@ export namespace DAL
                 return std::unexpected<Core::DbError>{ Core::DbError::constraint_violation(
                     "SQLitePoolOptions::min_size cannot exceed max_size") };
             }
+            if (path == ":memory:" && options.max_size > 1)
+            {
+                return std::unexpected<Core::DbError>{ Core::DbError::constraint_violation(
+                    "SQLiteConnectionPool does not support max_size > 1 for \":memory:\" (each connection opens an isolated database; "
+                    "use max_size = 1 or a file-backed database)") };
+            }
 
             auto pool = std::make_shared<SQLiteConnectionPool>(PrivateTag{}, std::move(path), std::move(options));
+            pool->idle_.reserve(pool->options_.max_size);
             for (std::size_t i = 0; i < pool->options_.min_size; ++i)
             {
                 auto conn_res = pool->open_connection();
@@ -345,29 +356,60 @@ export namespace DAL
             {
                 return;
             }
+            bool clean = true;
             try
             {
                 conn->finalize_active_cursors();
                 if (conn->is_open() && conn->in_transaction())
                 {
-                    (void)conn->rollback();
+                    if (auto rb_res = conn->rollback(); !rb_res)
+                    {
+                        clean = false;
+                    }
+                    if (conn->is_open() && conn->in_transaction())
+                    {
+                        clean = false;
+                    }
                 }
             } catch (...)
             {
+                clean = false;
             }
 
+            if (!clean)
+            {
+                conn->close();
+                conn.reset();
+            }
+
+            bool notify_all = false;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                if (!closed_ && conn->is_open())
+                if (clean && !closed_ && conn && conn->is_open())
                 {
                     idle_.push_back(std::move(conn));
                 }
-                else if (total_created_ > 0)
+                else
                 {
-                    --total_created_;
+                    if (total_created_ > 0)
+                    {
+                        --total_created_;
+                    }
+                    if (!clean && path_ == ":memory:")
+                    {
+                        closed_ = true;
+                    }
+                    notify_all = true;
                 }
             }
-            cv_.notify_one();
+            if (notify_all)
+            {
+                cv_.notify_all();
+            }
+            else
+            {
+                cv_.notify_one();
+            }
         }
 
         std::string path_;

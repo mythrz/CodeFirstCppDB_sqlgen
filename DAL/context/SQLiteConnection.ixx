@@ -347,6 +347,63 @@ export namespace DAL
             return {};
         }
 
+        template<typename DTO>
+        [[nodiscard]] std::expected<void, Core::DbError> ensure_table_only_created()
+        {
+            if (!is_open())
+            {
+                return std::unexpected<Core::DbError>{ Core::DbError::connection_error(
+                    "Cannot create table: database connection is closed") };
+            }
+            auto parts_res = detail::build_table_ddl_parts<DTO>();
+            if (!parts_res)
+            {
+                return std::unexpected<Core::DbError>{ parts_res.error() };
+            }
+            return execute_prepared(parts_res->create_table_sql);
+        }
+
+        template<typename DTO>
+        [[nodiscard]] std::expected<void, Core::DbError> ensure_table_indexes_created()
+        {
+            if (!is_open())
+            {
+                return std::unexpected<Core::DbError>{ Core::DbError::connection_error(
+                    "Cannot create table indexes: database connection is closed") };
+            }
+            auto parts_res = detail::build_table_ddl_parts<DTO>();
+            if (!parts_res)
+            {
+                return std::unexpected<Core::DbError>{ parts_res.error() };
+            }
+            for (const auto& idx_sql : parts_res->index_sqls)
+            {
+                if (auto res = execute_prepared(idx_sql); !res)
+                {
+                    return res;
+                }
+            }
+            return {};
+        }
+
+        [[nodiscard]] std::expected<bool, Core::DbError> table_exists_nocase(std::string_view table_name) const
+        {
+            if (!is_open())
+            {
+                return std::unexpected<Core::DbError>{ Core::DbError::connection_error(
+                    "Cannot check table existence: database connection is closed") };
+            }
+            const std::array<DynamicCell, 1> params{ DynamicCell{ std::string{ table_name } } };
+            auto res = query_rows(
+                "SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = ? COLLATE NOCASE LIMIT 1;",
+                std::span<const DynamicCell>{ params });
+            if (!res)
+            {
+                return std::unexpected<Core::DbError>{ res.error() };
+            }
+            return !res->rows.empty();
+        }
+
         template<rfl::internal::StringLiteral IndexName, typename DTO, typename... ColTypes>
             requires(sizeof...(ColTypes) >= 1)
         [[nodiscard]] std::expected<void, Core::DbError> ensure_index_created(bool unique, const ColTypes&...)

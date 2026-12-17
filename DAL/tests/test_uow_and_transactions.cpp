@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <sqlgen.hpp>
 #include <sqlgen/sqlite.hpp>
+#include <sqlite3.h>
 
 import std;
 import codefirst.core;
@@ -2738,6 +2739,254 @@ namespace
             {
                 EXPECT_FALSE((*it).has_value());
             }
+        }
+        EXPECT_EQ(pool->available(), 1u);
+    }
+
+    // =========================================================================
+    // O2: Retire connections whose rollback fails & avoid allocation on release
+    // =========================================================================
+    int deny_rollback_authorizer(void*, int action_code, const char* arg1, const char*, const char*, const char*)
+    {
+        if (action_code == SQLITE_TRANSACTION && arg1 != nullptr && std::string_view{ arg1 } == "ROLLBACK")
+        {
+            return SQLITE_DENY;
+        }
+        return SQLITE_OK;
+    }
+
+    TEST(ConnectionPoolHardeningTest, O2RetiresConnectionWhenRollbackFails)
+    {
+        // 1. 1-slot disk pool: denied ROLLBACK retires broken handle, next borrower gets fresh clean handle
+        {
+            const auto dbPath = std::filesystem::temp_directory_path() / "codefirst_o2_disk_pool_test.db";
+            struct Cleanup
+            {
+                std::filesystem::path p;
+                ~Cleanup()
+                {
+                    std::error_code ec;
+                    std::filesystem::remove(p, ec);
+                    std::filesystem::remove(p.string() + "-wal", ec);
+                    std::filesystem::remove(p.string() + "-shm", ec);
+                }
+            } cleanup{ dbPath };
+
+            DAL::SQLitePoolOptions opts{};
+            opts.min_size = 1;
+            opts.max_size = 1;
+            opts.acquire_timeout = std::chrono::milliseconds{ 200 };
+            auto poolRes = DAL::SQLiteConnectionPool::create(dbPath, opts);
+            ASSERT_TRUE(poolRes.has_value()) << poolRes.error().to_string();
+            auto pool = *poolRes;
+
+            {
+                auto leaseRes = pool->acquire();
+                ASSERT_TRUE(leaseRes.has_value());
+                ASSERT_TRUE((*leaseRes)->begin_transaction().has_value());
+                ASSERT_EQ(sqlite3_set_authorizer((*leaseRes)->native_handle(), &deny_rollback_authorizer, nullptr), SQLITE_OK);
+                // Lease goes out of scope with uncommitted transaction and ROLLBACK denied
+            }
+
+            // Broken handle must have been retired (not returned to idle)
+            EXPECT_EQ(pool->size(), 0u);
+            EXPECT_EQ(pool->available(), 0u);
+            EXPECT_FALSE(pool->is_closed());
+
+            // Next acquire opens a fresh, clean connection
+            {
+                auto lease2 = pool->acquire();
+                ASSERT_TRUE(lease2.has_value()) << lease2.error().to_string();
+                EXPECT_FALSE((*lease2)->in_transaction());
+                EXPECT_TRUE((*lease2)->execute_raw("CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY);").has_value());
+            }
+            EXPECT_EQ(pool->size(), 1u);
+            EXPECT_EQ(pool->available(), 1u);
+        }
+
+        // 2. 1-slot :memory: pool: denied ROLLBACK retires handle and closes pool
+        {
+            DAL::SQLitePoolOptions opts{};
+            opts.min_size = 1;
+            opts.max_size = 1;
+            opts.acquire_timeout = std::chrono::milliseconds{ 100 };
+            auto poolRes = DAL::SQLiteConnectionPool::create(":memory:", opts);
+            ASSERT_TRUE(poolRes.has_value()) << poolRes.error().to_string();
+            auto pool = *poolRes;
+
+            {
+                auto leaseRes = pool->acquire();
+                ASSERT_TRUE(leaseRes.has_value());
+                ASSERT_TRUE((*leaseRes)->begin_transaction().has_value());
+                ASSERT_EQ(sqlite3_set_authorizer((*leaseRes)->native_handle(), &deny_rollback_authorizer, nullptr), SQLITE_OK);
+            }
+
+            EXPECT_TRUE(pool->is_closed());
+            EXPECT_EQ(pool->size(), 0u);
+            EXPECT_EQ(pool->available(), 0u);
+            EXPECT_FALSE(pool->acquire().has_value());
+        }
+
+        // 3. close() while a lease is checked out + clean return on min_size=0, max_size=1
+        {
+            DAL::SQLitePoolOptions opts{};
+            opts.min_size = 0;
+            opts.max_size = 1;
+            auto poolRes = DAL::SQLiteConnectionPool::create(":memory:", opts);
+            ASSERT_TRUE(poolRes.has_value());
+            auto pool = *poolRes;
+
+            {
+                auto lease1 = pool->acquire();
+                ASSERT_TRUE(lease1.has_value());
+            }
+            EXPECT_EQ(pool->size(), 1u);
+            EXPECT_EQ(pool->available(), 1u);
+
+            {
+                auto lease2 = pool->acquire();
+                ASSERT_TRUE(lease2.has_value());
+                pool->close();
+                EXPECT_TRUE(pool->is_closed());
+            }
+            EXPECT_EQ(pool->size(), 0u);
+            EXPECT_EQ(pool->available(), 0u);
+        }
+    }
+
+    // =========================================================================
+    // O4: Reject multi-slot pools for literal ":memory:"
+    // =========================================================================
+    TEST(ConnectionPoolHardeningTest, O4RejectsMultiSlotInMemoryPool)
+    {
+        // Default options (max_size = 8) rejected for ":memory:"
+        auto defRes = DAL::SQLiteConnectionPool::create(":memory:");
+        ASSERT_FALSE(defRes.has_value());
+        EXPECT_EQ(defRes.error().code, Core::DbErrorCode::ConstraintViolation);
+        EXPECT_NE(defRes.error().message.find("max_size = 1"), std::string::npos);
+        EXPECT_NE(defRes.error().message.find("file-backed"), std::string::npos);
+
+        // Explicit max_size = 2 rejected
+        DAL::SQLitePoolOptions twoOpts{};
+        twoOpts.min_size = 1;
+        twoOpts.max_size = 2;
+        auto twoRes = DAL::SQLiteConnectionPool::create(":memory:", twoOpts);
+        ASSERT_FALSE(twoRes.has_value());
+        EXPECT_EQ(twoRes.error().code, Core::DbErrorCode::ConstraintViolation);
+
+        // max_size = 1 accepted: row persists across sequential leases, overlapping acquire times out
+        DAL::SQLitePoolOptions oneOpts{};
+        oneOpts.min_size = 1;
+        oneOpts.max_size = 1;
+        oneOpts.acquire_timeout = std::chrono::milliseconds{ 40 };
+        auto oneRes = DAL::SQLiteConnectionPool::create(":memory:", oneOpts);
+        ASSERT_TRUE(oneRes.has_value()) << oneRes.error().to_string();
+        auto pool = *oneRes;
+
+        {
+            auto l1 = pool->acquire();
+            ASSERT_TRUE(l1.has_value());
+            ASSERT_TRUE((*l1)->execute_raw("CREATE TABLE kv (k TEXT PRIMARY KEY); INSERT INTO kv VALUES ('persisted');").has_value());
+            auto overlap = pool->acquire();
+            EXPECT_FALSE(overlap.has_value());
+        }
+        {
+            auto l2 = pool->acquire();
+            ASSERT_TRUE(l2.has_value());
+            auto rows = (*l2)->query_rows("SELECT k FROM kv;");
+            ASSERT_TRUE(rows.has_value());
+            ASSERT_EQ(rows->rows.size(), 1u);
+        }
+    }
+
+    // =========================================================================
+    // O3: Pooled-stream ownership contract (ctx.stream_as vs lease.connection()->stream_as)
+    // =========================================================================
+    struct O3StreamRow
+    {
+        int id = 0;
+        std::string label;
+    };
+
+    TEST(ConnectionPoolHardeningTest, O3PooledStreamOwnershipContract)
+    {
+        DAL::SQLitePoolOptions opts{};
+        opts.min_size = 1;
+        opts.max_size = 1;
+        opts.acquire_timeout = std::chrono::milliseconds{ 40 };
+        auto poolRes = DAL::SQLiteConnectionPool::create(":memory:", opts);
+        ASSERT_TRUE(poolRes.has_value());
+        auto pool = *poolRes;
+
+        {
+            auto l = pool->acquire();
+            ASSERT_TRUE(l.has_value());
+            ASSERT_TRUE((*l)->execute_raw(
+                                "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT); "
+                                "INSERT INTO items VALUES (1, 'a'), (2, 'b');")
+                            .has_value());
+        }
+
+        // 1. Escaping ctx.stream_as<Row>() holds lease while unstarted and while suspended after row 1
+        {
+            auto make_escaping_stream = [&]()
+            {
+                auto leaseRes = pool->acquire();
+                DAL::DbContextBase<DAL::SQLiteConnection> ctx(leaseRes->connection());
+                return ctx.stream_as<O3StreamRow>("SELECT id, label FROM items ORDER BY id;");
+            };
+
+            auto gen = make_escaping_stream();
+            EXPECT_EQ(pool->available(), 0u);
+            EXPECT_FALSE(pool->acquire().has_value());
+
+            auto it = gen.begin();
+            ASSERT_NE(it, gen.end());
+            ASSERT_TRUE((*it).has_value());
+            EXPECT_EQ((*it)->id, 1);
+            EXPECT_EQ((*it)->label, "a");
+
+            // Still checked out while suspended after row 1
+            EXPECT_EQ(pool->available(), 0u);
+            EXPECT_FALSE(pool->acquire().has_value());
+
+            ++it;
+            ASSERT_NE(it, gen.end());
+            ASSERT_TRUE((*it).has_value());
+            EXPECT_EQ((*it)->id, 2);
+            EXPECT_EQ((*it)->label, "b");
+
+            ++it;
+            EXPECT_EQ(it, gen.end());
+        }
+        EXPECT_EQ(pool->available(), 1u);
+
+        // 2. Early destruction of escaping stream releases lease immediately
+        {
+            auto gen = [&]()
+            {
+                auto leaseRes = pool->acquire();
+                DAL::DbContextBase<DAL::SQLiteConnection> ctx(leaseRes->connection());
+                return ctx.stream_as<O3StreamRow>("SELECT id, label FROM items ORDER BY id;");
+            }();
+            auto it = gen.begin();
+            ASSERT_NE(it, gen.end());
+            ASSERT_TRUE((*it).has_value());
+            EXPECT_EQ(pool->available(), 0u);
+        }
+        EXPECT_EQ(pool->available(), 1u);
+
+        // 3. Direct lease.connection()->stream_as<Row>() works while lease stays in scope
+        {
+            auto leaseRes = pool->acquire();
+            ASSERT_TRUE(leaseRes.has_value());
+            int count = 0;
+            for (auto&& row : leaseRes->connection()->stream_as<O3StreamRow>("SELECT id, label FROM items ORDER BY id;"))
+            {
+                ASSERT_TRUE(row.has_value());
+                ++count;
+            }
+            EXPECT_EQ(count, 2);
         }
         EXPECT_EQ(pool->available(), 1u);
     }
