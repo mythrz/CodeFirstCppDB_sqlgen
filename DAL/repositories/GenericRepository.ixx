@@ -204,7 +204,12 @@ export namespace DAL::Repositories
             {
                 return std::unexpected<Core::DbError>{ Core::DbError::connection_error("Database connection is null") };
             }
-            auto dto = DAL::Mappers::MapperTraits<Domain, DTO>::to_dto(item);
+            auto dto_res = DAL::Mappers::MapperTraits<Domain, DTO>::try_to_dto(item);
+            if (!dto_res)
+            {
+                return std::unexpected<Core::DbError>{ dto_res.error() };
+            }
+            const auto& dto = *dto_res;
             if constexpr (requires { conn_->try_insert(dto); })
             {
                 return conn_->try_insert(dto);
@@ -226,7 +231,17 @@ export namespace DAL::Repositories
             {
                 return std::unexpected<Core::DbError>{ Core::DbError::connection_error("Database connection is null") };
             }
-            auto dtos = items | std::views::transform(DAL::Mappers::MapperTraits<Domain, DTO>::to_dto) | std::ranges::to<std::vector>();
+            std::vector<DTO> dtos;
+            dtos.reserve(items.size());
+            for (const auto& item : items)
+            {
+                auto dto_res = DAL::Mappers::MapperTraits<Domain, DTO>::try_to_dto(item);
+                if (!dto_res)
+                {
+                    return std::unexpected<Core::DbError>{ dto_res.error() };
+                }
+                dtos.push_back(std::move(*dto_res));
+            }
             if constexpr (requires { conn_->try_insert_many(dtos); })
             {
                 return conn_->try_insert_many(dtos);
@@ -248,7 +263,12 @@ export namespace DAL::Repositories
             {
                 return std::unexpected<Core::DbError>{ Core::DbError::connection_error("Database connection is null") };
             }
-            auto dto = DAL::Mappers::MapperTraits<Domain, DTO>::to_dto(item);
+            auto dto_res = DAL::Mappers::MapperTraits<Domain, DTO>::try_to_dto(item);
+            if (!dto_res)
+            {
+                return std::unexpected<Core::DbError>{ dto_res.error() };
+            }
+            const auto& dto = *dto_res;
             if constexpr (requires { conn_->try_update(dto); })
             {
                 return conn_->try_update(dto);

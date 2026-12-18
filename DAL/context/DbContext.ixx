@@ -820,6 +820,34 @@ export namespace DAL
                 return std::unexpected<Core::DbError>{ Core::DbError::constraint_violation(
                     "Target schema user_version cannot be negative") };
             }
+            if (self.state_->in_migration_)
+            {
+                return std::unexpected<Core::DbError>{ Core::DbError::constraint_violation(
+                    "Cannot invoke migrate_to() re-entrantly while a migration is already in progress") };
+            }
+            if (self.is_deferred() || self.pending_changes_count() > 0)
+            {
+                return std::unexpected<Core::DbError>{ Core::DbError::constraint_violation(
+                    "Cannot migrate schema while deferred changes or pending Unit-of-Work operations exist") };
+            }
+
+            self.state_->in_migration_ = true;
+            struct MigrationGuard
+            {
+                bool& flag;
+                ~MigrationGuard() noexcept
+                {
+                    flag = false;
+                }
+            } migration_guard{ self.state_->in_migration_ };
+
+            if (!self.conn_->in_transaction())
+            {
+                if (auto fk_res = self.conn_->enable_foreign_keys(); !fk_res)
+                {
+                    return fk_res;
+                }
+            }
 
             {
                 detail::WriteBatchTxGuard<ConnectionHandle> tx_guard(self.conn_);
@@ -936,6 +964,12 @@ export namespace DAL
                             }
                         }
 
+                        if (!self.conn_->in_transaction())
+                        {
+                            return std::unexpected<Core::DbError>{ Core::DbError::connection_error(
+                                "Migration transaction was rolled back unexpectedly") };
+                        }
+
                         // Create declared secondary indexes for pre-existing tables after migration_fn completes.
                         pos = 0;
                         template for (constexpr std::size_t idx : order)
@@ -973,6 +1007,12 @@ export namespace DAL
                                 return mig_res;
                             }
                         }
+
+                        if (!self.conn_->in_transaction())
+                        {
+                            return std::unexpected<Core::DbError>{ Core::DbError::connection_error(
+                                "Migration transaction was rolled back unexpectedly") };
+                        }
                     }
 
                     if (auto ver_res = self.set_user_version(target_version); !ver_res)
@@ -987,7 +1027,7 @@ export namespace DAL
                 }
             }
 
-            return self.conn_->enable_foreign_keys();
+            return {};
         }
 
         template<typename Self>

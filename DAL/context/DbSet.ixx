@@ -1741,7 +1741,12 @@ export namespace DAL
                 }
                 if constexpr (requires(ConnectionHandle& c, const DTO& d) { c.template try_insert_returning_pk<DTO>(d); })
                 {
-                    const DTO dto = DAL::Mappers::MapperTraits<Domain, DTO>::to_dto(item);
+                    auto dto_res = DAL::Mappers::MapperTraits<Domain, DTO>::try_to_dto(item);
+                    if (!dto_res)
+                    {
+                        return std::unexpected<Core::DbError>{ dto_res.error() };
+                    }
+                    const DTO& dto = *dto_res;
                     auto pk_res = conn_->template try_insert_returning_pk<DTO>(dto);
                     if (!pk_res)
                     {
@@ -1785,7 +1790,12 @@ export namespace DAL
                     {
                         return std::unexpected<Core::DbError>{ Core::DbError::connection_error("Database connection is null") };
                     }
-                    const DTO dto = DAL::Mappers::MapperTraits<Domain, DTO>::to_dto(item);
+                    auto dto_res = DAL::Mappers::MapperTraits<Domain, DTO>::try_to_dto(item);
+                    if (!dto_res)
+                    {
+                        return std::unexpected<Core::DbError>{ dto_res.error() };
+                    }
+                    const DTO& dto = *dto_res;
                     auto ins_res = conn_->template try_insert_exact_one<DTO>(dto);
                     if (!ins_res)
                     {
@@ -1818,8 +1828,12 @@ export namespace DAL
         {
             if constexpr (Schema::SinglePrimaryKey<DTO> && Schema::has_auto_incr_primary_key<DTO>())
             {
-                const DTO dto = DAL::Mappers::MapperTraits<Domain, DTO>::to_dto(item);
-                return dto_has_unset_auto_incr_key(dto);
+                auto dto_res = DAL::Mappers::MapperTraits<Domain, DTO>::try_to_dto(item);
+                if (!dto_res)
+                {
+                    return false;
+                }
+                return dto_has_unset_auto_incr_key(*dto_res);
             }
             else
             {
@@ -1845,7 +1859,12 @@ export namespace DAL
         static std::expected<Domain, Core::DbError> upsert_single_returning_hydrated(
             const std::shared_ptr<RepoType>& repo, const std::shared_ptr<ConnectionHandle>& conn, const Domain& item)
         {
-            const DTO dto = DAL::Mappers::MapperTraits<Domain, DTO>::to_dto(item);
+            auto dto_res = DAL::Mappers::MapperTraits<Domain, DTO>::try_to_dto(item);
+            if (!dto_res)
+            {
+                return std::unexpected<Core::DbError>{ dto_res.error() };
+            }
+            const DTO& dto = *dto_res;
             const bool needs_rowid = dto_has_unset_auto_incr_key(dto);
 
             if (conn)

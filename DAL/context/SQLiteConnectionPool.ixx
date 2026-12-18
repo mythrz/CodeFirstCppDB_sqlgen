@@ -41,12 +41,6 @@ export namespace DAL
     {
     public:
         PooledConnection() = default;
-        PooledConnection(std::shared_ptr<SQLiteConnectionPool> pool, std::shared_ptr<SQLiteConnection> conn)
-            : lease_(
-                  (pool && conn) ? std::make_shared<detail::PoolLeaseControlBlock>(std::move(pool), std::move(conn))
-                                 : std::shared_ptr<detail::PoolLeaseControlBlock>{})
-        {
-        }
 
         PooledConnection(const PooledConnection&) = delete;
         PooledConnection& operator=(const PooledConnection&) = delete;
@@ -112,6 +106,15 @@ export namespace DAL
         }
 
     private:
+        friend class SQLiteConnectionPool;
+
+        PooledConnection(std::shared_ptr<SQLiteConnectionPool> pool, std::shared_ptr<SQLiteConnection> conn)
+            : lease_(
+                  (pool && conn) ? std::make_shared<detail::PoolLeaseControlBlock>(std::move(pool), std::move(conn))
+                                 : std::shared_ptr<detail::PoolLeaseControlBlock>{})
+        {
+        }
+
         std::shared_ptr<detail::PoolLeaseControlBlock> lease_;
     };
 
@@ -227,11 +230,59 @@ export namespace DAL
                         idle_.pop_back();
                         if (conn && conn->is_open())
                         {
-                            return PooledConnection{ shared_from_this(), std::move(conn) };
+                            lock.unlock();
+                            try
+                            {
+                                if (options_.connection_options.on_query)
+                                {
+                                    conn->set_query_tracer(options_.connection_options.on_query);
+                                }
+                                return PooledConnection{ shared_from_this(), std::move(conn) };
+                            } catch (...)
+                            {
+                                bool notify_all = false;
+                                {
+                                    std::lock_guard<std::mutex> relock(mutex_);
+                                    if (!closed_ && conn && conn->is_open())
+                                    {
+                                        conn->set_query_tracer({});
+                                        idle_.push_back(std::move(conn));
+                                    }
+                                    else
+                                    {
+                                        if (total_created_ > 0)
+                                        {
+                                            --total_created_;
+                                        }
+                                        if (path_ == ":memory:")
+                                        {
+                                            closed_ = true;
+                                        }
+                                        notify_all = true;
+                                    }
+                                }
+                                if (notify_all)
+                                {
+                                    cv_.notify_all();
+                                }
+                                else
+                                {
+                                    cv_.notify_one();
+                                }
+                                return std::unexpected<Core::DbError>{ Core::DbError::connection_error(
+                                    "Failed to allocate connection pool lease") };
+                            }
                         }
                         if (total_created_ > 0)
                         {
                             --total_created_;
+                        }
+                        if (path_ == ":memory:")
+                        {
+                            closed_ = true;
+                            lock.unlock();
+                            cv_.notify_all();
+                            return std::unexpected<Core::DbError>{ Core::DbError::connection_error("SQLiteConnectionPool is closed") };
                         }
                         continue;
                     }
@@ -274,7 +325,22 @@ export namespace DAL
                         return std::unexpected<Core::DbError>{ Core::DbError::connection_error("SQLiteConnectionPool is closed") };
                     }
 
-                    return PooledConnection{ shared_from_this(), std::move(*conn_res) };
+                    try
+                    {
+                        return PooledConnection{ shared_from_this(), std::move(*conn_res) };
+                    } catch (const std::bad_alloc&)
+                    {
+                        {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            if (total_created_ > 0)
+                            {
+                                --total_created_;
+                            }
+                        }
+                        cv_.notify_one();
+                        return std::unexpected<Core::DbError>{ Core::DbError::connection_error(
+                            "Failed to allocate connection pool lease") };
+                    }
                 }
             }
         }
@@ -370,6 +436,7 @@ export namespace DAL
             bool clean = true;
             try
             {
+                conn->set_query_tracer({});
                 conn->finalize_active_cursors();
                 if (conn->is_open() && conn->in_transaction())
                 {
@@ -406,7 +473,7 @@ export namespace DAL
                     {
                         --total_created_;
                     }
-                    if (!clean && path_ == ":memory:")
+                    if (path_ == ":memory:")
                     {
                         closed_ = true;
                     }

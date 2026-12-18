@@ -2308,7 +2308,7 @@ export namespace DAL
             {
                 return std::unexpected<Core::DbError>{ chk.error() };
             }
-            auto rows = query_rows(std::format("PRAGMA index_list(\"{}\");", table_name));
+            auto rows = query_rows(std::format("PRAGMA main.index_list(\"{}\");", table_name));
             if (!rows)
             {
                 return std::unexpected<Core::DbError>{ rows.error() };

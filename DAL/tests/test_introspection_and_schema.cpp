@@ -1391,7 +1391,7 @@ namespace
         ASSERT_TRUE(ddlRes.has_value()) << ddlRes.error().to_string();
         ASSERT_GE(ddlRes->size(), 2u);
         EXPECT_NE((*ddlRes)[0].find("CREATE TABLE IF NOT EXISTS \"U5Accounts\""), std::string::npos);
-        EXPECT_NE((*ddlRes)[1].find("CREATE INDEX IF NOT EXISTS \"idx_U5Accounts_email\""), std::string::npos);
+        EXPECT_NE((*ddlRes)[1].find("CREATE INDEX IF NOT EXISTS main.\"idx_U5Accounts_email\""), std::string::npos);
 
         // 2. verify_schema() before ensure_created reports missing table
         auto driftBefore = db.verify_schema();
@@ -1877,5 +1877,141 @@ namespace
         auto clean2 = db.verify_schema();
         ASSERT_TRUE(clean2.has_value());
         EXPECT_TRUE(clean2->is_clean());
+    }
+
+    TEST(IntrospectionAndSchemaTest, MigrateToRejectsDeferredModePendingQueueReentrancyAndSilentRollback)
+    {
+        // 1. defer_changes(true) on empty queue is rejected
+        {
+            auto connRes = DAL::SQLiteConnection::open_in_memory();
+            ASSERT_TRUE(connRes.has_value());
+            O1MigrationContext db(*connRes);
+            db.defer_changes(true);
+
+            int cbCalls = 0;
+            auto res = db.migrate_to(
+                1,
+                [&](std::int32_t, std::int32_t) -> std::expected<void, Core::DbError>
+                {
+                    ++cbCalls;
+                    return {};
+                });
+            ASSERT_FALSE(res.has_value());
+            EXPECT_EQ(res.error().code, Core::DbErrorCode::ConstraintViolation);
+            EXPECT_EQ(cbCalls, 0);
+            EXPECT_EQ(db.try_user_version().value_or(-1), 0);
+        }
+
+        // 2. Pending queued insert is rejected and remains saveable afterwards
+        {
+            auto connRes = DAL::SQLiteConnection::open_in_memory();
+            ASSERT_TRUE(connRes.has_value());
+            O1MigrationContext db(*connRes);
+            ASSERT_TRUE(db.ensure_created().has_value());
+            db.defer_changes(true);
+            ASSERT_TRUE(db.players.add(O1PlayerV2{ 0, "Queued", "queued@example.com", 10 }).has_value());
+            db.defer_changes(false);
+            EXPECT_EQ(db.pending_changes_count(), 1u);
+
+            auto res = db.migrate_to(
+                1,
+                [](std::int32_t, std::int32_t) -> std::expected<void, Core::DbError>
+                {
+                    return {};
+                });
+            ASSERT_FALSE(res.has_value());
+            EXPECT_EQ(res.error().code, Core::DbErrorCode::ConstraintViolation);
+            EXPECT_EQ(db.pending_changes_count(), 1u);
+            EXPECT_EQ(db.try_user_version().value_or(-1), 0);
+
+            ASSERT_TRUE(db.save_changes().has_value());
+            EXPECT_EQ(db.players.count(), 1u);
+        }
+
+        // 3. Re-entrant migrate_to() / migrate() inside callback is rejected
+        {
+            auto connRes = DAL::SQLiteConnection::open_in_memory();
+            ASSERT_TRUE(connRes.has_value());
+            O1MigrationContext db(*connRes);
+
+            std::expected<void, Core::DbError> innerRes{};
+            auto outerRes = db.migrate_to(
+                1,
+                [&](std::int32_t, std::int32_t) -> std::expected<void, Core::DbError>
+                {
+                    innerRes = db.migrate_to(
+                        2,
+                        [](std::int32_t, std::int32_t) -> std::expected<void, Core::DbError>
+                        {
+                            return {};
+                        });
+                    return {};
+                });
+            ASSERT_TRUE(outerRes.has_value()) << outerRes.error().to_string();
+            ASSERT_FALSE(innerRes.has_value());
+            EXPECT_EQ(innerRes.error().code, Core::DbErrorCode::ConstraintViolation);
+            EXPECT_EQ(db.try_user_version().value_or(-1), 1);
+        }
+
+        // 4. Callback triggers INSERT OR ROLLBACK and ignores error -> migrate_to() fails without advancing user_version
+        {
+            auto connRes = DAL::SQLiteConnection::open_in_memory();
+            ASSERT_TRUE(connRes.has_value());
+            auto conn = *connRes;
+            ASSERT_TRUE(conn->execute_raw("CREATE TABLE \"UniqueRoll\" (\"id\" INTEGER PRIMARY KEY);").has_value());
+            ASSERT_TRUE(conn->execute_raw("INSERT INTO \"UniqueRoll\" (\"id\") VALUES (1);").has_value());
+
+            O1MigrationContext db(conn);
+            auto res = db.migrate_to(
+                1,
+                [&](std::int32_t, std::int32_t) -> std::expected<void, Core::DbError>
+                {
+                    // Trigger an engine-level ROLLBACK and intentionally ignore the error
+                    (void)db.execute_raw("INSERT OR ROLLBACK INTO \"UniqueRoll\" (\"id\") VALUES (1);");
+                    return {};
+                });
+            ASSERT_FALSE(res.has_value());
+            EXPECT_EQ(res.error().code, Core::DbErrorCode::ConnectionError);
+            EXPECT_EQ(db.try_user_version().value_or(-1), 0);
+        }
+    }
+
+    TEST(IntrospectionAndSchemaTest, IndexDdlAndIntrospectionTargetMainDespiteTempTableShadowing)
+    {
+        auto connRes = DAL::SQLiteConnection::open_in_memory();
+        ASSERT_TRUE(connRes.has_value());
+        auto conn = *connRes;
+
+        // Create a TEMP table with the same name as U5Accounts and a different schema/index
+        ASSERT_TRUE(conn->execute_raw("CREATE TEMP TABLE \"U5Accounts\" (\"id\" INTEGER PRIMARY KEY, \"temp_col\" TEXT);").has_value());
+        ASSERT_TRUE(conn->execute_raw("CREATE INDEX temp.\"idx_temp_only\" ON \"U5Accounts\" (\"temp_col\");").has_value());
+
+        U5AppContext db(conn);
+        ASSERT_TRUE(db.ensure_created().has_value());
+
+        // list_indexes() must inspect main.U5Accounts, NOT temp.U5Accounts
+        auto idxsRes = conn->list_indexes("U5Accounts");
+        ASSERT_TRUE(idxsRes.has_value()) << idxsRes.error().to_string();
+
+        bool sawMainIdx = false;
+        bool sawTempIdx = false;
+        for (const auto& idx : *idxsRes)
+        {
+            if (idx.name == "idx_U5Accounts_email")
+            {
+                sawMainIdx = true;
+            }
+            if (idx.name == "idx_temp_only")
+            {
+                sawTempIdx = true;
+            }
+        }
+        EXPECT_TRUE(sawMainIdx);
+        EXPECT_FALSE(sawTempIdx);
+
+        auto masterRows = conn->query_rows(
+            "SELECT name FROM main.sqlite_master WHERE type = 'index' AND tbl_name = 'U5Accounts' AND name = 'idx_U5Accounts_email';");
+        ASSERT_TRUE(masterRows.has_value()) << masterRows.error().to_string();
+        EXPECT_EQ(masterRows->rows.size(), 1u);
     }
 } // namespace

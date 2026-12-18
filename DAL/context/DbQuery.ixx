@@ -35,7 +35,8 @@ export namespace DAL
             }
             else if constexpr (Schema::detail::is_ymd_v<T>)
             {
-                return Schema::detail::format_ymd_iso8601(val);
+                auto fmt_res = Schema::detail::try_format_ymd_iso8601(val);
+                return fmt_res ? std::move(*fmt_res) : std::string{};
             }
             else if constexpr (Schema::detail::is_fs_path_v<T>)
             {
@@ -86,9 +87,10 @@ export namespace DAL
             }
             else if constexpr (Schema::detail::is_ymd_v<T>)
             {
-                if (!val.ok())
+                auto fmt_res = Schema::detail::try_format_ymd_iso8601(val);
+                if (!fmt_res)
                 {
-                    return Core::DbError::constraint_violation("Calendar date query parameter is invalid");
+                    return fmt_res.error();
                 }
                 return std::nullopt;
             }

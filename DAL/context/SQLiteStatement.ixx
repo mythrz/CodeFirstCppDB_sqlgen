@@ -596,7 +596,7 @@ export namespace DAL
                         {
                             post_stmts.push_back(
                                 std::format(
-                                    "CREATE {}INDEX IF NOT EXISTS \"{}\" ON \"{}\" (\"{}\");",
+                                    "CREATE {}INDEX IF NOT EXISTS main.\"{}\" ON \"{}\" (\"{}\");",
                                     meta.index_unique ? "UNIQUE " : "",
                                     idx_name,
                                     table_name,
@@ -627,7 +627,7 @@ export namespace DAL
                 }
                 create_sql += std::format(", PRIMARY KEY ({})", cols);
                 post_stmts.push_back(
-                    std::format("CREATE UNIQUE INDEX IF NOT EXISTS \"ux_{}_composite_pk\" ON \"{}\" ({});", table_name, table_name, cols));
+                    std::format("CREATE UNIQUE INDEX IF NOT EXISTS main.\"ux_{}_composite_pk\" ON \"{}\" ({});", table_name, table_name, cols));
             }
             create_sql += ");";
 
@@ -674,7 +674,7 @@ export namespace DAL
                     }
                     post_stmts.push_back(
                         std::format(
-                            "CREATE {}INDEX IF NOT EXISTS \"{}\" ON \"{}\" ({});",
+                            "CREATE {}INDEX IF NOT EXISTS main.\"{}\" ON \"{}\" ({});",
                             ci.unique ? "UNIQUE " : "",
                             idx_name,
                             table_name,
@@ -2230,12 +2230,12 @@ export namespace DAL
             }
             else if constexpr (Schema::detail::is_ymd_v<CleanT>)
             {
-                if (!field.ok())
+                auto iso = Schema::detail::try_format_ymd_iso8601(field);
+                if (!iso)
                 {
-                    return std::unexpected<Core::DbError>{ Core::DbError::constraint_violation("Calendar date is invalid") };
+                    return std::unexpected<Core::DbError>{ iso.error() };
                 }
-                const std::string iso = Schema::detail::format_ymd_iso8601(field);
-                return bind_typed_field(db, stmt, idx, iso, false);
+                return bind_typed_field(db, stmt, idx, *iso, false);
             }
             else if constexpr (Schema::detail::is_fs_path_v<CleanT>)
             {
@@ -2350,11 +2350,12 @@ export namespace DAL
             }
             else if constexpr (Schema::detail::is_ymd_v<CleanT>)
             {
-                if (!val.ok())
+                auto iso = Schema::detail::try_format_ymd_iso8601(val);
+                if (!iso)
                 {
-                    return std::unexpected<Core::DbError>{ Core::DbError::constraint_violation("Calendar date is invalid") };
+                    return std::unexpected<Core::DbError>{ iso.error() };
                 }
-                return DynamicCell{ Schema::detail::format_ymd_iso8601(val) };
+                return DynamicCell{ std::move(*iso) };
             }
             else if constexpr (Schema::detail::is_fs_path_v<CleanT>)
             {

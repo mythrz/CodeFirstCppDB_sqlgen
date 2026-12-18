@@ -1266,4 +1266,90 @@ namespace
         EXPECT_EQ(added->updated_at, ms2500);
     }
 
+    TEST(PhaseO7aUtcTimestampBoundsTest, YearMonthDayBoundsAndInvalidDateRejection)
+    {
+        using namespace std::chrono;
+
+        // 1. Valid boundaries: 0000-01-01, 9999-12-31, 2024-02-29
+        const year_month_day ymdMin = year{ 0 } / January / day{ 1 };
+        const year_month_day ymdMax = year{ 9999 } / December / day{ 31 };
+        const year_month_day ymdLeap = year{ 2024 } / February / day{ 29 };
+
+        auto fmtMin = DAL::Schema::detail::try_format_ymd_iso8601(ymdMin);
+        ASSERT_TRUE(fmtMin.has_value()) << fmtMin.error().to_string();
+        EXPECT_EQ(*fmtMin, "0000-01-01");
+
+        auto fmtMax = DAL::Schema::detail::try_format_ymd_iso8601(ymdMax);
+        ASSERT_TRUE(fmtMax.has_value()) << fmtMax.error().to_string();
+        EXPECT_EQ(*fmtMax, "9999-12-31");
+
+        auto fmtLeap = DAL::Schema::detail::try_format_ymd_iso8601(ymdLeap);
+        ASSERT_TRUE(fmtLeap.has_value()) << fmtLeap.error().to_string();
+        EXPECT_EQ(*fmtLeap, "2024-02-29");
+
+        // 2. Invalid dates: negative year, year >= 10000, non-existent calendar date
+        const year_month_day ymdNeg = year{ -1 } / January / day{ 1 };
+        const year_month_day ymdOver = year{ 10000 } / January / day{ 1 };
+        const year_month_day ymdBadDay = year{ 2026 } / February / day{ 31 };
+
+        for (const auto& bad : { ymdNeg, ymdOver, ymdBadDay })
+        {
+            auto res = DAL::Schema::detail::try_format_ymd_iso8601(bad);
+            ASSERT_FALSE(res.has_value());
+            EXPECT_EQ(res.error().code, Core::DbErrorCode::ConstraintViolation);
+        }
+
+        // 3. End-to-end DB insert & query rejection leaves 0 rows inserted
+        auto connRes = DAL::SQLiteConnection::open_in_memory();
+        ASSERT_TRUE(connRes.has_value());
+        U2EventsContext db(connRes.value());
+        ASSERT_TRUE(db.ensure_created().has_value());
+
+        const auto validSec = sys_seconds{ sys_days{ year{ 2024 } / February / day{ 29 } } };
+        const auto validMs = sys_time<milliseconds>{ validSec };
+
+        for (const auto& bad : { ymdNeg, ymdOver, ymdBadDay })
+        {
+            auto insRes = db.events.add(
+                U2Event{
+                    .id = 0,
+                    .title = "BadDate",
+                    .created_at = validSec,
+                    .updated_at = validMs,
+                    .due_date = bad,
+                    .attachment_path = std::filesystem::path{ "bad.bin" },
+                    .uuid = {},
+                    .priority = U2Priority::Low,
+                    .completed_date = std::nullopt,
+                });
+            ASSERT_FALSE(insRes.has_value());
+            EXPECT_EQ(insRes.error().code, Core::DbErrorCode::ConstraintViolation);
+
+            auto qRes = db.events.where_equal<"due_date">(bad).try_to_vector();
+            ASSERT_FALSE(qRes.has_value());
+            EXPECT_EQ(qRes.error().code, Core::DbErrorCode::ConstraintViolation);
+        }
+        EXPECT_EQ(db.events.count(), 0u);
+
+        // 4. Valid boundary dates round-trip cleanly through DB
+        for (const auto& good : { ymdMin, ymdMax, ymdLeap })
+        {
+            auto insRes = db.events.add_returning(
+                U2Event{
+                    .id = 0,
+                    .title = "GoodDate",
+                    .created_at = validSec,
+                    .updated_at = validMs,
+                    .due_date = good,
+                    .attachment_path = std::filesystem::path{ "ok.bin" },
+                    .uuid = {},
+                    .priority = U2Priority::High,
+                    .completed_date = good,
+                });
+            ASSERT_TRUE(insRes.has_value()) << insRes.error().to_string();
+            EXPECT_EQ(insRes->due_date, good);
+        }
+        EXPECT_EQ(db.events.count(), 3u);
+    }
+
 } // namespace

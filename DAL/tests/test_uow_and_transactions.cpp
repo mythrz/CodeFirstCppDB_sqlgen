@@ -3003,4 +3003,70 @@ namespace
         EXPECT_EQ(pool->available(), 1u);
     }
 
+    TEST(ConnectionPoolHardeningTest, MemoryPoolClosesWhenSoleConnectionClosedByBorrower)
+    {
+        DAL::SQLitePoolOptions opts;
+        opts.min_size = 1;
+        opts.max_size = 1;
+        opts.acquire_timeout = std::chrono::milliseconds{ 100 };
+
+        auto poolRes = DAL::SQLiteConnectionPool::create(":memory:", opts);
+        ASSERT_TRUE(poolRes.has_value()) << poolRes.error().to_string();
+        auto pool = *poolRes;
+
+        {
+            auto leaseRes = pool->acquire();
+            ASSERT_TRUE(leaseRes.has_value()) << leaseRes.error().to_string();
+            ASSERT_TRUE((*leaseRes)->execute_raw("CREATE TABLE keep_alive(id INTEGER PRIMARY KEY);").has_value());
+            (*leaseRes)->close();
+        }
+
+        EXPECT_TRUE(pool->is_closed());
+        EXPECT_EQ(pool->size(), 0u);
+        EXPECT_EQ(pool->available(), 0u);
+
+        auto nextRes = pool->acquire();
+        EXPECT_FALSE(nextRes.has_value());
+        if (!nextRes)
+        {
+            EXPECT_EQ(nextRes.error().code, Core::DbErrorCode::ConnectionError);
+        }
+    }
+
+    TEST(ConnectionPoolHardeningTest, PoolResetsBorrowerQueryTracerOnRelease)
+    {
+        const auto dbPath = make_unique_temp_db_path("codefirst_pool_tracer_reset");
+        const ScopedTempDbCleanup cleanup{ dbPath };
+
+        DAL::SQLitePoolOptions opts;
+        opts.min_size = 1;
+        opts.max_size = 1;
+        opts.acquire_timeout = std::chrono::milliseconds{ 200 };
+
+        auto poolRes = DAL::SQLiteConnectionPool::create(dbPath, opts);
+        ASSERT_TRUE(poolRes.has_value()) << poolRes.error().to_string();
+        auto pool = *poolRes;
+
+        int borrower1Calls = 0;
+        {
+            auto lease1 = pool->acquire();
+            ASSERT_TRUE(lease1.has_value()) << lease1.error().to_string();
+            (*lease1)->set_query_tracer(
+                [&borrower1Calls](std::string_view, std::chrono::nanoseconds)
+                {
+                    ++borrower1Calls;
+                });
+            ASSERT_TRUE((*lease1)->query_rows("SELECT 1;").has_value());
+            EXPECT_GT(borrower1Calls, 0);
+        }
+
+        const int callsAfterRelease = borrower1Calls;
+        {
+            auto lease2 = pool->acquire();
+            ASSERT_TRUE(lease2.has_value()) << lease2.error().to_string();
+            ASSERT_TRUE((*lease2)->query_rows("SELECT 2;").has_value());
+        }
+        EXPECT_EQ(borrower1Calls, callsAfterRelease);
+    }
+
 } // namespace

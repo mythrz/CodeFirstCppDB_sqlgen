@@ -195,6 +195,7 @@ export namespace DAL
             std::vector<std::size_t> pending_base_stack_{};
             bool defer_changes_{ false };
             bool change_tracking_enabled_{ false };
+            bool in_migration_{ false };
             std::map<std::pair<std::type_index, std::string>, TrackedEntityEntry> tracked_entries_{};
             std::optional<BaselineCheckpoint> outer_tx_checkpoint_{};
 

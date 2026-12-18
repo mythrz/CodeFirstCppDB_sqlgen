@@ -364,10 +364,25 @@ export namespace DAL::Schema
             return ymd;
         }
 
+        [[nodiscard]] inline std::expected<std::string, Core::DbError> try_format_ymd_iso8601(std::chrono::year_month_day ymd)
+        {
+            const int yr = static_cast<int>(ymd.year());
+            if (!ymd.ok() || yr < 0 || yr > 9999)
+            {
+                return std::unexpected<Core::DbError>{ Core::DbError::constraint_violation(
+                    "Calendar date is invalid or outside fixed-width ISO-8601 range [0000, 9999]") };
+            }
+            return std::format("{:04d}-{:02d}-{:02d}", yr, static_cast<unsigned>(ymd.month()), static_cast<unsigned>(ymd.day()));
+        }
+
         [[nodiscard]] inline std::string format_ymd_iso8601(std::chrono::year_month_day ymd)
         {
-            return std::format(
-                "{:04d}-{:02d}-{:02d}", static_cast<int>(ymd.year()), static_cast<unsigned>(ymd.month()), static_cast<unsigned>(ymd.day()));
+            auto res = try_format_ymd_iso8601(ymd);
+            if (!res)
+            {
+                throw std::out_of_range(res.error().message);
+            }
+            return std::move(*res);
         }
 
         template<typename SysTimeT>
@@ -1063,6 +1078,12 @@ export namespace DAL::Schema
                 throw std::invalid_argument("Field cannot have multiple [[=DAL::Schema::references<...>]] annotations");
             }
             const bool has_fk = (fk_count == 1);
+            constexpr auto self_fk_anns = std::define_static_array(std::meta::annotations_of_with_type(m, ^^references_self));
+            if (has_fk && !self_fk_anns.empty())
+            {
+                throw std::invalid_argument(
+                    "Conflicting annotations: [[=DAL::Schema::references_self]] cannot be combined with [[=DAL::Schema::references<...>]]");
+            }
 
             if constexpr (!pk_anns.empty())
             {
@@ -1122,7 +1143,7 @@ export namespace DAL::Schema
 
             for (const auto& prev : seen_col_names)
             {
-                if (prev == safe_col_name)
+                if (ascii_iequals(prev, safe_col_name))
                 {
                     throw std::invalid_argument("Annotated entity has duplicate synthesized column name");
                 }

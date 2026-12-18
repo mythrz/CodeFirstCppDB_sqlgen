@@ -675,6 +675,17 @@ export namespace DAL::Mappers
             }
         }
 
+        [[nodiscard]] static std::expected<DTO, Core::DbError> try_to_dto(const Domain& domain)
+        {
+            try
+            {
+                return to_dto(domain);
+            } catch (const std::out_of_range& ex)
+            {
+                return std::unexpected<Core::DbError>{ Core::DbError::constraint_violation(ex.what()) };
+            }
+        }
+
         template<typename PkVal>
         [[nodiscard]] static std::expected<Domain, Core::DbError> try_with_primary_key(const Domain& domain, const PkVal& new_pk_val)
             requires DAL::Schema::SinglePrimaryKey<DTO>

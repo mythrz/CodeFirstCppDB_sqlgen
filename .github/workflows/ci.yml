@@ -292,6 +292,53 @@ jobs:
           check_compile_fail "old_member_name" "m_rawName, level" "unknown column"
           check_compile_fail "empty_token" "display_name,,level" "empty column token"
 
+          check_custom_compile_fail() {
+            local label="$1"
+            local expected_diag="$2"
+            cat > /tmp/cf_no_legacy_consumer/main.cpp
+            local out
+            if out=$(cmake --build /tmp/cf_no_legacy_consumer/build --target no_legacy_app 2>&1); then
+              echo "FAIL [${label}]: expected compilation failure, but build succeeded"
+              exit 1
+            fi
+            if ! grep -Fq "${expected_diag}" <<< "${out}"; then
+              echo "FAIL [${label}]: expected diagnostic '${expected_diag}' not found in output:"
+              echo "${out}"
+              exit 1
+            fi
+            echo "PASS [${label}]: rejected with '${expected_diag}'"
+          }
+
+          check_custom_compile_fail "case_insensitive_dup_col" "duplicate synthesized column name" <<'EOF'
+          import std;
+          import codefirst.dal;
+          struct [[= DAL::Schema::table("DupColModels")]] DupColModel {
+              [[= DAL::Schema::primary_key{}]] int id = 0;
+              [[= DAL::Schema::column("Name")]] std::string first_name;
+              [[= DAL::Schema::column("name")]] std::string second_name;
+          };
+          int main() {
+              using Dto = DAL::Schema::SchemaOf_t<DupColModel>;
+              return sizeof(Dto);
+          }
+          EOF
+
+          check_custom_compile_fail "references_self_and_external_fk" "cannot be combined" <<'EOF'
+          import std;
+          import codefirst.dal;
+          struct [[= DAL::Schema::table("Parents")]] Parent {
+              [[= DAL::Schema::primary_key{}]] int id = 0;
+          };
+          struct [[= DAL::Schema::table("BadFkModels")]] BadFkModel {
+              [[= DAL::Schema::primary_key{}]] int id = 0;
+              [[= DAL::Schema::references_self{}]] [[= DAL::Schema::references<Parent>{}]] std::optional<int> parent_id;
+          };
+          int main() {
+              using Dto = DAL::Schema::SchemaOf_t<BadFkModel>;
+              return sizeof(Dto);
+          }
+          EOF
+
       - name: Verify external add_subdirectory multi-module consumer (legacy aliases ON)
         run: |
           mkdir -p /tmp/cf_subdir_consumer
