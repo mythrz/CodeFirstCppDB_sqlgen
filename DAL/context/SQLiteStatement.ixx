@@ -627,7 +627,8 @@ export namespace DAL
                 }
                 create_sql += std::format(", PRIMARY KEY ({})", cols);
                 post_stmts.push_back(
-                    std::format("CREATE UNIQUE INDEX IF NOT EXISTS main.\"ux_{}_composite_pk\" ON \"{}\" ({});", table_name, table_name, cols));
+                    std::format(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS main.\"ux_{}_composite_pk\" ON \"{}\" ({});", table_name, table_name, cols));
             }
             create_sql += ");";
 
